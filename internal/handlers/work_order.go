@@ -51,7 +51,7 @@ var woContractTypes = []woContractTypeInfo{
 // woAllowedWhtRates are the per-line wht_rate values a Work Order line may use (1 is never a default).
 var woAllowedWhtRates = []float64{1, 3, 5}
 
-const woContractDescriptionMaxRunes = 2000
+const woContractDescriptionMaxRunes = 3000
 
 func isValidWOContractType(code string) bool {
 	for _, ct := range woContractTypes {

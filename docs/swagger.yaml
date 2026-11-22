@@ -11341,7 +11341,7 @@ paths:
       consumes:
       - application/json
       description: Updates the free-text description on an existing purchase_order_line.
-        Empty string clears it (stored as NULL). Max 1000 chars.
+        Empty string clears it (stored as NULL). Max 3000 chars.
       parameters:
       - description: PO ID
         in: path

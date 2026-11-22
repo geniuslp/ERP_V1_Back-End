@@ -12200,7 +12200,7 @@
                         "BearerAuth": []
                     }
                 ],
-                "description": "Updates the free-text description on an existing purchase_order_line. Empty string clears it (stored as NULL). Max 1000 chars.",
+                "description": "Updates the free-text description on an existing purchase_order_line. Empty string clears it (stored as NULL). Max 3000 chars.",
                 "consumes": [
                     "application/json"
                 ],

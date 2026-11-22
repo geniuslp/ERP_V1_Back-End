@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"erp-api/internal/middleware"
 	"erp-api/internal/models"
@@ -27,6 +28,9 @@ func NewPOHandler(db *pgxpool.Pool) *POHandler {
 	return &POHandler{db: db}
 }
 
+// poLineDescriptionMaxRunes is the max length (in characters) of a PO line description (purchase_order_line.remarks is TEXT).
+const poLineDescriptionMaxRunes = 3000
+
 // normalizeDescription trims a PO line description, maps "" to nil, and enforces a max length.
 func normalizeDescription(d *string) (*string, error) {
 	if d == nil {
@@ -36,8 +40,9 @@ func normalizeDescription(d *string) (*string, error) {
 	if s == "" {
 		return nil, nil
 	}
-	if len(s) > 1000 {
-		return nil, fiber.NewError(fiber.StatusBadRequest, "description must be at most 1000 characters")
+	// Count characters (runes), not bytes: Thai is 3 bytes per character in UTF-8.
+	if utf8.RuneCountInString(s) > poLineDescriptionMaxRunes {
+		return nil, fiber.NewError(fiber.StatusBadRequest, fmt.Sprintf("description must be at most %d characters", poLineDescriptionMaxRunes))
 	}
 	return &s, nil
 }
@@ -3079,7 +3084,7 @@ func (h *POHandler) AddLines(c *fiber.Ctx) error {
 
 // UpdateLine godoc
 // @Summary      Update a PO line description
-// @Description  Updates the free-text description on an existing purchase_order_line. Empty string clears it (stored as NULL). Max 1000 chars.
+// @Description  Updates the free-text description on an existing purchase_order_line. Empty string clears it (stored as NULL). Max 3000 chars.
 // @Tags         Purchase Order
 // @Security     BearerAuth
 // @Accept       json
