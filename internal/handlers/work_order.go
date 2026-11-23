@@ -346,7 +346,7 @@ func (h *WorkOrderHandler) Create(c *fiber.Ctx) error {
 			use_discount, discount_type, use_vat, use_wht,
 			total_amount, discount_amount, vat_amount, wht_amount, net_amount,
 			project_name_text, subcontractor_signed_name, advance_deduct_amount, approver_id,
-			has_penalty, warranty_note, pr_id,
+			has_penalty, warranty_note, pr_id, advance_return_pct,
 			created_by, updated_by
 		) VALUES (
 			$1,$2,$3,$4,$5,
@@ -360,7 +360,7 @@ func (h *WorkOrderHandler) Create(c *fiber.Ctx) error {
 			$34,$35,$36,$37,
 			$38,$39,$40,$41,$42,
 			$43,$44,COALESCE($45,0),$46,
-			COALESCE($47,false),$48,NULLIF($49::bigint,0),
+			COALESCE($47,false),$48,NULLIF($49::bigint,0), COALESCE($50,0),
 			$30,$30
 		) RETURNING id`,
 		woNo, woDate, req.EmployerName, req.ProjectCode, req.ProjectScopeText,
@@ -374,7 +374,7 @@ func (h *WorkOrderHandler) Create(c *fiber.Ctx) error {
 		useDiscount, discountType, useVAT, useWHT,
 		totalAmount, discountAmount, vatAmount, whtAmount, netAmount,
 		req.ProjectNameText, req.SubcontractorSignedName, advanceDeductAmount, req.ApproverID,
-		req.HasPenalty, req.WarrantyNote, req.PRID,
+		req.HasPenalty, req.WarrantyNote, req.PRID, req.AdvanceReturnPct,
 	).Scan(&woID)
 	if err != nil {
 		return fiber.NewError(fiber.StatusInternalServerError, "insert error: "+err.Error())
@@ -529,7 +529,7 @@ const workOrderSelectCols = `
 	(SELECT COUNT(*) FROM work_order_edit_log wel WHERE wel.wo_id = wo.id) AS revision_round,
 	wo.updated_by, uu.full_name AS updated_by_name,
 	COALESCE(apru.full_name, evu.full_name) AS approver_name, ev.ev_at, evu.full_name AS approved_by_name,
-	wo.has_penalty, wo.warranty_note, wo.pr_id, prq.pr_no`
+	wo.has_penalty, wo.warranty_note, wo.pr_id, prq.pr_no, wo.advance_return_pct`
 
 var workOrderJoins = `
 	FROM work_order wo
@@ -561,7 +561,7 @@ func scanWorkOrder(row interface{ Scan(dest ...any) error }) (*models.WorkOrder,
 		&w.TotalAmount, &w.DiscountAmount, &w.VatAmount, &w.WhtAmount, &w.NetAmount,
 		&w.SupplierID, &w.ProjectNameText, &w.AdvanceDeductAmount, &w.ApproverID, &w.RevisionRound,
 		&w.UpdatedBy, &w.UpdatedByName, &w.ApproverName, &w.ApprovedAt, &w.ApprovedByName,
-		&w.HasPenalty, &w.WarrantyNote, &w.PRID, &w.PRNo,
+		&w.HasPenalty, &w.WarrantyNote, &w.PRID, &w.PRNo, &w.AdvanceReturnPct,
 	)
 	if err != nil {
 		return nil, err
@@ -1219,7 +1219,8 @@ func (h *WorkOrderHandler) update(c *fiber.Ctx, editApproved bool) error {
 			approver_id = COALESCE($47, approver_id),
 			has_penalty = COALESCE($48, has_penalty),
 			warranty_note = $49,
-			pr_id = CASE WHEN $50::bigint IS NULL THEN pr_id WHEN $50::bigint = 0 THEN NULL ELSE $50::bigint END
+			pr_id = CASE WHEN $50::bigint IS NULL THEN pr_id WHEN $50::bigint = 0 THEN NULL ELSE $50::bigint END,
+			advance_return_pct = COALESCE($51, advance_return_pct)
 		WHERE id = $43`,
 		woDate, req.EmployerName, req.ProjectCode, req.ProjectScopeText,
 		req.SupplierID, req.SupplierName, req.ContactPerson, req.SupplierAddress, req.SupplierPhone,
@@ -1232,7 +1233,7 @@ func (h *WorkOrderHandler) update(c *fiber.Ctx, editApproved bool) error {
 		totalAmount, discountAmount, vatAmount, whtAmount, netAmount,
 		newStatus, claims.UserID, id,
 		req.ProjectNameText, req.SubcontractorSignedName, req.AdvanceDeductAmount, req.ApproverID,
-		req.HasPenalty, req.WarrantyNote, req.PRID,
+		req.HasPenalty, req.WarrantyNote, req.PRID, req.AdvanceReturnPct,
 	); err != nil {
 		return fiber.NewError(fiber.StatusInternalServerError, "update error: "+err.Error())
 	}

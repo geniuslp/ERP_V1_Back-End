@@ -1605,3 +1605,13 @@ This change ships **together with the pending Work Order code** (the `work_order
     Approver scope: `approvalScopeDocs["PR"]` (+ `docTypeTable["PR"]`, `my-pending-counts` returns `pr`). `GET /pr?my_approvals=true` (assigned or already decided by the caller; scope from the JWT), list/detail carry `approver_id`, `approver_name`, `reject_reason`; `GET /pr/:id?for_approval=true` is guarded like PO/Memo/WO. Approve/reject: `PUT /approval/PR/:id/approve|reject` (`comments` = reject reason, stored in `pr_status_log.remarks`).
     Tests: `pr_approval_flow_test.go` (dev DB, one rolled-back tx: approver gates, PENDING_APPROVAL + approval_request, scope, `PostApprove`, resubmit/withdraw) passes on dev and on a UAT copy with real data. **Not tested over HTTP / UI.**
     dev: 029 applied (`schema_migrations` 30). **UAT/prod not run yet** (UAT needs 026–029). After 029 a UAT copy had menus 61 = dev 61, PR roles 9 (= PO), existing 5 PRs untouched.
+
+## 🔴 WO 7.1 vs 7.4 — separate values (2026-11-23, owner's rule)
+
+- `work_order.advance_deduct_pct` / `advance_deduct_amount` = **7.1 เงินล่วงหน้า** (the advance paid). Also the base of the contractor-bill ADVANCE deduction.
+- `work_order.advance_return_pct` (migration `063_wo_advance_return_pct.sql`, `numeric(5,2) NOT NULL DEFAULT 0`, CHECK 0..100) = **7.4 หักเงินคืนล่วงหน้า**:
+  ONLY the advance taken back because the contract value was reduced. Typed by the user; 0 = "ไม่มี". **7.1 has nothing to do with 7.4** —
+  never derive 7.4 from 7.1, `revision_round` or any remaining-advance figure.
+- Create: `advance_return_pct = COALESCE($50,0)`; Update: `advance_return_pct = COALESCE($51, advance_return_pct)` (omitted on PUT keeps the stored value);
+  it is the last column of `workOrderSelectCols` / `scanWorkOrder`. If you add another WO column, append it at the end of all three places (placeholder numbers are positional).
+- Deploy order: SQL 063 on UAT/prod (manual) → this backend → frontend.

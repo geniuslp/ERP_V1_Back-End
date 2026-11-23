@@ -1635,6 +1635,7 @@ type WorkOrder struct {
 	RetentionPct            float64   `json:"retention_pct"`
 	AdvanceDeductPct        float64   `json:"advance_deduct_pct"`
 	AdvanceDeductAmount     float64   `json:"advance_deduct_amount"`
+	AdvanceReturnPct        float64   `json:"advance_return_pct"`
 	ApproverID              *int64    `json:"approver_id"`
 	// List/detail display fields: last editor (work_order.updated_by — set only by a real edit of the content),
 	// the assigned approver (approver_id; the user who actually approved when approver_id is NULL), and the latest
@@ -1724,6 +1725,7 @@ type CreateWorkOrderRequest struct {
 	ProgressPaymentNote *string  `json:"progress_payment_note"`
 	RetentionPct        *float64 `json:"retention_pct"`
 	AdvanceDeductPct    *float64 `json:"advance_deduct_pct"`    // display value, stored as sent
+	AdvanceReturnPct    *float64 `json:"advance_return_pct"`    // 7.4 หักเงินคืนล่วงหน้า (%), typed by the user when the contract value is reduced; omitted on PUT keeps the stored value
 	ApproverID          *int64   `json:"approver_id"` // chosen from GET /master/eligible-approvers?doc_type=WO; required at submit; omitted on PUT keeps the stored value
 	AdvanceDeductAmount *float64 `json:"advance_deduct_amount"` // Create: omitted => ROUND(contract_amount*pct/100,2); Update: omitted => stored amount kept
 	OtherDeductionNote  *string  `json:"other_deduction_note"`

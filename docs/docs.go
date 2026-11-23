@@ -20173,6 +20173,10 @@ const docTemplate = `{
                 "advance_pct": {
                     "type": "number"
                 },
+                "advance_return_pct": {
+                    "description": "7.4 หักเงินคืนล่วงหน้า (%), typed by the user when the contract value is reduced; omitted on PUT keeps the stored value",
+                    "type": "number"
+                },
                 "approver_id": {
                     "description": "chosen from GET /master/eligible-approvers?doc_type=WO; required at submit; omitted on PUT keeps the stored value",
                     "type": "integer"

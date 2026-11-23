@@ -6,6 +6,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"erp-api/internal/middleware"
@@ -63,7 +64,8 @@ func (h *OFReportHandler) ListPRs(c *fiber.Ctx) error {
 
 	from := ` FROM purchase_request pr
 		LEFT JOIN project pj ON pj.project_code = pr.project_code
-		LEFT JOIN users u1 ON u1.id = pr.requested_by`
+		LEFT JOIN users u1 ON u1.id = pr.requested_by
+		LEFT JOIN departments dp ON dp.dept_code = pr.dept_code`
 
 	var total int64
 	if err := h.db.QueryRow(context.Background(), `SELECT COUNT(*)`+from+where, args...).Scan(&total); err != nil {
@@ -73,7 +75,7 @@ func (h *OFReportHandler) ListPRs(c *fiber.Ctx) error {
 	listArgs := append(append([]any{}, args...), limit, (page-1)*limit)
 	rows, err := h.db.Query(context.Background(), `
 		SELECT pr.id, pr.pr_no, pr.pr_date::text, pr.job_code, pr.order_type, pr.project_code, pj.project_name,
-		       COALESCE(u1.full_name, ''), pr.remarks, `+sqlPRHasOrderableLine+` AS has_remaining`+from+where+`
+		       COALESCE(u1.full_name, ''), pr.remarks, pr.dept_code, dp.dept_name, `+sqlPRHasOrderableLine+` AS has_remaining`+from+where+`
 		ORDER BY pr.pr_date DESC, pr.id DESC
 		LIMIT $`+strconv.Itoa(len(args)+1)+` OFFSET $`+strconv.Itoa(len(args)+2), listArgs...)
 	if err != nil {
@@ -91,13 +93,15 @@ func (h *OFReportHandler) ListPRs(c *fiber.Ctx) error {
 		ProjectName  *string `json:"project_name"`
 		RequestedBy  string  `json:"requested_by"`
 		Remarks      *string `json:"remarks"`
+		DeptCode     *string `json:"dept_code"`
+		DeptName     *string `json:"dept_name"`
 		HasRemaining bool    `json:"has_remaining"`
 	}
 	items := make([]item, 0)
 	for rows.Next() {
 		var it item
 		if err := rows.Scan(&it.ID, &it.PRNo, &it.PRDate, &it.JobCode, &it.OrderType, &it.ProjectCode, &it.ProjectName,
-			&it.RequestedBy, &it.Remarks, &it.HasRemaining); err != nil {
+			&it.RequestedBy, &it.Remarks, &it.DeptCode, &it.DeptName, &it.HasRemaining); err != nil {
 			return err
 		}
 		items = append(items, it)
@@ -179,6 +183,85 @@ func (h *OFReportHandler) ListLines(c *fiber.Ctx) error {
 		return err
 	}
 	return c.JSON(fiber.Map{"success": true, "data": lines})
+}
+
+// ListReductions  GET /reports/of/pr-reduce/prs/:id/reductions
+// History of the PR as printable batches: one batch = one save of the reduce screen (the rows written in one
+// transaction share reduced_at / reduced_by / reason). Oldest first, so the caller can number them "ครั้งที่ 1, 2, ...".
+func (h *OFReportHandler) ListReductions(c *fiber.Ctx) error {
+	prID, err := strconv.ParseInt(c.Params("id"), 10, 64)
+	if err != nil {
+		return fiber.NewError(fiber.StatusBadRequest, "invalid PR id")
+	}
+	var exists bool
+	if err := h.db.QueryRow(context.Background(),
+		`SELECT EXISTS (SELECT 1 FROM purchase_request pr WHERE pr.id=$1 AND pr.deleted_at IS NULL)`, prID).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		return fiber.NewError(fiber.StatusNotFound, "PR not found")
+	}
+
+	rows, err := h.db.Query(context.Background(), `
+		SELECT r.reduced_at, r.reduced_by, COALESCE(NULLIF(u.full_name, ''), u.username, ''), r.reason,
+		       prl.line_no, `+costCodeSQL("csub", "cj", "cg", "csg")+` AS cost_code, r.mat_code,
+		       TRIM(COALESCE(mn.mat_name, '') || ' ' || COALESCE(ss.spec_description, '')) AS material,
+		       un.unit_name, r.qty_decrement
+		FROM pr_line_reduction r
+		JOIN purchase_request_line prl ON prl.id = r.pr_line_id
+		JOIN material_code mc ON mc.mat_code = r.mat_code
+		JOIN mat_name mn ON mn.id = mc.mat_name_id
+		LEFT JOIN unit un ON un.id = mc.unit_id
+		LEFT JOIN spec_size ss ON ss.id = mc.spec_id
+		LEFT JOIN users u ON u.id = r.reduced_by
+		LEFT JOIN cost_subgroup csg ON csg.id = prl.cost_subgroup_id
+		LEFT JOIN cost_group cg ON cg.id = csg.group_id
+		LEFT JOIN cost_job cj ON cj.id = cg.job_id
+		LEFT JOIN cost_subject csub ON csub.id = cj.subject_id
+		WHERE r.pr_id = $1
+		ORDER BY r.reduced_at, r.id`, prID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	type item struct {
+		LineNo       int     `json:"line_no"`
+		CostCode     *string `json:"cost_code"`
+		MatCode      string  `json:"mat_code"`
+		Material     string  `json:"material"`
+		UnitName     *string `json:"unit_name"`
+		QtyDecrement float64 `json:"qty_decrement"`
+	}
+	type batch struct {
+		ReducedAt   string `json:"reduced_at"`
+		ReducedBy   int64  `json:"reduced_by"`
+		ReducedName string `json:"reduced_by_name"`
+		Reason      string `json:"reason"`
+		Items       []item `json:"items"`
+	}
+	batches := make([]*batch, 0)
+	for rows.Next() {
+		var at time.Time
+		var by int64
+		var byName, reason string
+		var it item
+		if err := rows.Scan(&at, &by, &byName, &reason, &it.LineNo, &it.CostCode, &it.MatCode, &it.Material, &it.UnitName, &it.QtyDecrement); err != nil {
+			return err
+		}
+		// timestamp without time zone holds local wall-clock time: format it without a zone so the browser shows it as is
+		atStr := at.Format("2006-01-02T15:04:05.000000")
+		// rows arrive ordered by reduced_at, so a batch is the run of rows with the same time / user / reason
+		if n := len(batches); n > 0 && batches[n-1].ReducedAt == atStr && batches[n-1].ReducedBy == by && batches[n-1].Reason == reason {
+			batches[n-1].Items = append(batches[n-1].Items, it)
+		} else {
+			batches = append(batches, &batch{ReducedAt: atStr, ReducedBy: by, ReducedName: byName, Reason: reason, Items: []item{it}})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	return c.JSON(fiber.Map{"success": true, "data": batches})
 }
 
 type prReduceItem struct {
