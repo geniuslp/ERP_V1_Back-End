@@ -41,6 +41,8 @@ var projectUsageSources = []projectUsageSource{
 	{"ใบโอนสต็อก (Stock Transfer)", []string{
 		`SELECT from_project_code FROM stock_transfer WHERE from_project_code = ANY($1)`,
 		`SELECT to_project_code FROM stock_transfer WHERE to_project_code = ANY($1)`}},
+	{"ทะเบียน Asset", []string{`SELECT project_code FROM asset WHERE project_code = ANY($1)`}},
+	{"ใบแจ้งซ่อม", []string{`SELECT project_code FROM repair_request WHERE project_code = ANY($1)`}},
 }
 
 // projectUsageSQL is built once: one UNION ALL query tagged with the source index, so a whole

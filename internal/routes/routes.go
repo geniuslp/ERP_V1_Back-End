@@ -194,6 +194,14 @@ func Register(app *fiber.App, db *pgxpool.Pool, cfg *config.Config) {
 	ofReport.Get("/pr-reduce/prs/:id/reductions", middleware.RequireMenuPermission(db, "MENU_OF_RPT_PR_REDUCE", "read"), ofReportH.ListReductions)
 	ofReport.Post("/pr-reduce/prs/:id/reduce", middleware.RequireMenuPermission(db, "MENU_OF_RPT_PR_REDUCE", "update"), ofReportH.Reduce)
 
+	// รายงาน MEMO — รายการลดยอด MEMO
+	memoReportH := handlers.NewMemoReportHandler(db)
+	memoReport := api.Group("/reports/memo")
+	memoReport.Use(jwt)
+	memoReport.Get("/reduce/memos", middleware.RequireMenuPermission(db, "MENU_MEMO_RPT_REDUCE", "read"), memoReportH.ListMemos)
+	memoReport.Get("/reduce/memos/:id/lines", middleware.RequireMenuPermission(db, "MENU_MEMO_RPT_REDUCE", "read"), memoReportH.ListLines)
+	memoReport.Post("/reduce/memos/:id/reduce", middleware.RequireMenuPermission(db, "MENU_MEMO_RPT_REDUCE", "update"), memoReportH.Reduce)
+
 	// Purchase Order
 	po := api.Group("/po")
 	po.Use(jwt)
@@ -235,6 +243,7 @@ func Register(app *fiber.App, db *pgxpool.Pool, cfg *config.Config) {
 	memo.Get("/", memoH.List)
 	memo.Post("/", memoH.Create)
 	memo.Get("/:id/available-lines", memoH.AvailableLines)
+	memo.Patch("/:id/flag", memoH.SetFlag)
 	memo.Get("/:id", memoH.GetByID)
 	memo.Put("/:id", memoH.Update)
 	memo.Delete("/:id", memoH.Delete)
@@ -378,6 +387,27 @@ func Register(app *fiber.App, db *pgxpool.Pool, cfg *config.Config) {
 
 	// Project-first Stock page (/master/stock): project list -> balance -> history. Registered before
 	// the other /stock routes; the two stock systems are returned typed by `source`, never UNIONed.
+	// เอกสารแจ้งซ่อม > 5.1 บันทึกการแจ้งซ่อม (migration 076)
+	repairH := handlers.NewRepairRequestHandler(db)
+	repair := api.Group("/repair-requests", jwt)
+	repair.Get("/", middleware.RequireMenuPermission(db, "MENU_REPAIR_REQUEST", "read"), repairH.List)
+	// อุปกรณ์ dropdown = asset categories, readable with the repair menu's own permission (static path before /:id)
+	repair.Get("/categories", middleware.RequireMenuPermission(db, "MENU_REPAIR_REQUEST", "read"), handlers.NewAssetHandler(db).Categories)
+	repair.Post("/", middleware.RequireMenuPermission(db, "MENU_REPAIR_REQUEST", "write"), repairH.Create)
+	repair.Get("/:id", middleware.RequireMenuPermission(db, "MENU_REPAIR_REQUEST", "read"), repairH.Get)
+	repair.Put("/:id", middleware.RequireMenuPermission(db, "MENU_REPAIR_REQUEST", "write"), repairH.Update)
+
+	// Asset register — IC > คลัง > คลัง Asset (migration 074). Static paths before /:id.
+	assetH := handlers.NewAssetHandler(db)
+	asset := api.Group("/asset", jwt)
+	asset.Get("/categories", middleware.RequireMenuPermission(db, "MENU_IC_STOCK_ASSET", "read"), assetH.Categories)
+	asset.Get("/materials", middleware.RequireMenuPermission(db, "MENU_IC_STOCK_ASSET", "read"), assetH.Materials)
+	asset.Get("/", middleware.RequireMenuPermission(db, "MENU_IC_STOCK_ASSET", "read"), assetH.List)
+	asset.Post("/", middleware.RequireMenuPermission(db, "MENU_IC_STOCK_ASSET", "write"), assetH.Create)
+	asset.Post("/bulk", middleware.RequireMenuPermission(db, "MENU_IC_STOCK_ASSET", "write"), assetH.BulkCreate)
+	asset.Get("/:id/movements", middleware.RequireMenuPermission(db, "MENU_IC_STOCK_ASSET", "read"), assetH.Movements)
+	asset.Put("/:id", middleware.RequireMenuPermission(db, "MENU_IC_STOCK_ASSET", "update"), assetH.Update)
+
 	stockByProjectH := handlers.NewStockByProjectHandler(db)
 	stock.Get("/by-project", stockByProjectH.ListProjects)
 	stock.Get("/by-project/:projectCode/balance", stockByProjectH.GetBalance)
@@ -541,6 +571,19 @@ func Register(app *fiber.App, db *pgxpool.Pool, cfg *config.Config) {
 	howTo.Post("/sections/:id/videos", middleware.RequireMenuPermission(db, "MENU_HOWTO_UPLOAD", "write"), howToH.UploadVideo)
 	howTo.Put("/videos/:id", middleware.RequireMenuPermission(db, "MENU_HOWTO_UPLOAD", "update"), howToH.UpdateVideo)
 	howTo.Delete("/videos/:id", middleware.RequireMenuPermission(db, "MENU_HOWTO_UPLOAD", "delete"), howToH.DeleteVideo)
+
+	// ใบแจ้งปัญหาการใช้งาน ERP. Reporter side = MENU_ERP_ISSUE (How To use: read = own tickets, write = create);
+	// admin side = MENU_ERP_ISSUE_ADMIN (Administration: read = all tickets, update = status/reply/files).
+	// NEW_MODULE approval goes through the generic PUT /approval/ERP_ISSUE/:id/approve|reject.
+	erpIssueH := handlers.NewERPIssueHandler(db)
+	erpIssues := api.Group("/erp-issues", jwt)
+	erpIssues.Get("/me", erpIssueH.Me) // static, before /:id; only reports the caller's own rights
+	// list: the handler checks MENU_ERP_ISSUE_ADMIN read for scope=all, MENU_ERP_ISSUE read otherwise
+	erpIssues.Get("/", erpIssueH.List)
+	erpIssues.Post("/", middleware.RequireMenuPermission(db, "MENU_ERP_ISSUE", "write"), erpIssueH.Create)
+	// detail: no menu guard — the handler allows reporter / assigned approver / admin (an approver may lack the menu)
+	erpIssues.Get("/:id", erpIssueH.Get)
+	erpIssues.Put("/:id/status", middleware.RequireMenuPermission(db, "MENU_ERP_ISSUE_ADMIN", "update"), erpIssueH.UpdateStatus)
 
 	// Approval Doc Types
 	docTypeH := handlers.NewApprovalDocTypeHandler(db)

@@ -1609,6 +1609,80 @@ const docTemplate = `{
                 }
             }
         },
+        "/erp-issues": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "scope=mine (default for non-admins: own + assigned as approver), all (admin only), approval (assigned to me, PENDING_APPROVAL). Filters: status, issue_type, search (no / title / detail / reporter), date_from, date_to (YYYY-MM-DD).",
+                "tags": [
+                    "ERP Issue"
+                ],
+                "summary": "List ERP issue tickets",
+                "responses": {}
+            },
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "multipart/form-data: issue_type (BUG|USAGE|IMPROVE|NEW_MODULE), title, detail, menu_code (required unless NEW_MODULE), module_name + approver_id (NEW_MODULE only), files (0..10, ≤10 MB each). Reporter = the caller, report date = now. NEW_MODULE -\u003e PENDING_APPROVAL (approval request to approver_id); otherwise PENDING (admins notified by trigger).",
+                "consumes": [
+                    "multipart/form-data"
+                ],
+                "tags": [
+                    "ERP Issue"
+                ],
+                "summary": "Create an ERP issue ticket",
+                "responses": {}
+            }
+        },
+        "/erp-issues/me": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "tags": [
+                    "ERP Issue"
+                ],
+                "summary": "ERP issue: what the current user may do (is_admin = may see all, can_manage = may change status)",
+                "responses": {}
+            }
+        },
+        "/erp-issues/{id}": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "tags": [
+                    "ERP Issue"
+                ],
+                "summary": "ERP issue detail (attachments + status log)",
+                "responses": {}
+            }
+        },
+        "/erp-issues/{id}/status": {
+            "put": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "JSON or multipart: status (PENDING|IN_PROGRESS|PREVIEW|RESOLVED|CLOSED), admin_remark, files (0..10, ≤10 MB each, linked to this status-log entry and shown to the reporter). Not allowed while PENDING_APPROVAL or after REJECTED. Reporter, date, menu and detail are never changed.",
+                "tags": [
+                    "ERP Issue"
+                ],
+                "summary": "Admin: change an ERP issue's status / reply",
+                "responses": {}
+            }
+        },
         "/finance/payments": {
             "get": {
                 "security": [
@@ -10098,6 +10172,49 @@ const docTemplate = `{
                         }
                     }
                 }
+            }
+        },
+        "/memo/{id}/flag": {
+            "patch": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Memo"
+                ],
+                "summary": "ติด/เอาธงแดงออกจาก Memo (หน้าตรวจสอบสถานะ)",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "Memo ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "is_flagged",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "type": "object",
+                            "properties": {
+                                "is_flagged": {
+                                    "type": "boolean"
+                                }
+                            }
+                        }
+                    }
+                ],
+                "responses": {}
             }
         },
         "/memo/{id}/submit": {
@@ -19201,6 +19318,14 @@ const docTemplate = `{
                 "discount": {
                     "type": "number"
                 },
+                "discount2": {
+                    "description": "ส่วนลด 2 (%), from what is left after Discount",
+                    "type": "number"
+                },
+                "discount3": {
+                    "description": "ส่วนลดที่ 3 (%), from what is left after Discount2",
+                    "type": "number"
+                },
                 "mat_code": {
                     "type": "string"
                 },
@@ -19299,6 +19424,20 @@ const docTemplate = `{
                 "rfq_id": {
                     "type": "integer"
                 },
+                "special_discount_avg": {
+                    "type": "boolean"
+                },
+                "special_discount_type": {
+                    "description": "Special Discount (end-of-bill, step 2): pct of / baht off the total after line discounts; avg = spread\nequally into every line's discount. Omitted = none.",
+                    "type": "string",
+                    "enum": [
+                        "pct",
+                        "amt"
+                    ]
+                },
+                "special_discount_value": {
+                    "type": "number"
+                },
                 "status": {
                     "type": "string",
                     "enum": [
@@ -19317,6 +19456,10 @@ const docTemplate = `{
                 },
                 "use_wht": {
                     "type": "boolean"
+                },
+                "vat_amount_manual": {
+                    "description": "VATAmountManual: VAT typed by hand (null = calculated 7%). Only used when use_vat is true.",
+                    "type": "number"
                 },
                 "warehouse_code": {
                     "type": "string"
@@ -20419,6 +20562,14 @@ const docTemplate = `{
                 "discount": {
                     "type": "number"
                 },
+                "discount2": {
+                    "description": "ส่วนลด 2 (%), from what is left after Discount",
+                    "type": "number"
+                },
+                "discount3": {
+                    "description": "ส่วนลดที่ 3 (%), from what is left after Discount2",
+                    "type": "number"
+                },
                 "id": {
                     "type": "integer"
                 },
@@ -20500,6 +20651,20 @@ const docTemplate = `{
                 "requested_by": {
                     "type": "integer"
                 },
+                "special_discount_avg": {
+                    "type": "boolean"
+                },
+                "special_discount_type": {
+                    "description": "Special Discount (end-of-bill, step 2): pct of / baht off the total after line discounts; avg = spread\nequally into every line's discount. Omitted = none.",
+                    "type": "string",
+                    "enum": [
+                        "pct",
+                        "amt"
+                    ]
+                },
+                "special_discount_value": {
+                    "type": "number"
+                },
                 "supplier_id": {
                     "type": "integer"
                 },
@@ -20511,6 +20676,10 @@ const docTemplate = `{
                 },
                 "use_wht": {
                     "type": "boolean"
+                },
+                "vat_amount_manual": {
+                    "description": "VATAmountManual: VAT typed by hand (null = calculated 7%). Only used when use_vat is true.",
+                    "type": "number"
                 },
                 "warehouse_code": {
                     "type": "string"
@@ -20781,6 +20950,10 @@ const docTemplate = `{
                 "approver_name": {
                     "type": "string"
                 },
+                "approver_username": {
+                    "description": "list page shows user IDs, not names",
+                    "type": "string"
+                },
                 "attachments": {
                     "type": "array",
                     "items": {
@@ -20799,8 +20972,16 @@ const docTemplate = `{
                 "department": {
                     "type": "string"
                 },
+                "edited_by_username": {
+                    "description": "NULL = never edited",
+                    "type": "string"
+                },
                 "id": {
                     "type": "integer"
+                },
+                "is_flagged": {
+                    "description": "red \"important\" flag on the status page, shared by all users",
+                    "type": "boolean"
                 },
                 "job_code": {
                     "description": "the ONE job (from the project's job_codes) this memo is for; NULL for old memos",
@@ -21046,6 +21227,14 @@ const docTemplate = `{
                 "discount": {
                     "type": "number"
                 },
+                "discount2": {
+                    "description": "ส่วนลด 2 (%)",
+                    "type": "number"
+                },
+                "discount3": {
+                    "description": "ส่วนลดที่ 3 (%)",
+                    "type": "number"
+                },
                 "line_discount": {
                     "type": "number"
                 },
@@ -21094,8 +21283,16 @@ const docTemplate = `{
                 "spec_name": {
                     "type": "string"
                 },
+                "special_disc_alloc": {
+                    "description": "SpecialDiscAlloc: this line's equal share of the PO's Special Discount (inside line_discount when averaged).",
+                    "type": "number"
+                },
                 "status": {
                     "type": "string"
+                },
+                "step_disc_amt": {
+                    "description": "ส่วนลด 2 in baht",
+                    "type": "number"
                 },
                 "unit_name": {
                     "description": "Added for the PO list line-item modal (GET /po/:id only). All nil when the underlying\njoin is missing. SpecName duplicates ` + "`" + `spec` + "`" + `; CostCodeFull duplicates ` + "`" + `cost_code` + "`" + `.",
@@ -21309,11 +21506,28 @@ const docTemplate = `{
                 "sales_person": {
                     "type": "string"
                 },
+                "special_discount_amount": {
+                    "type": "number"
+                },
+                "special_discount_avg": {
+                    "type": "boolean"
+                },
+                "special_discount_type": {
+                    "description": "Special Discount (end-of-bill, step 2) — see migration 066.",
+                    "type": "string"
+                },
+                "special_discount_value": {
+                    "type": "number"
+                },
                 "status": {
                     "type": "string"
                 },
                 "status_receive": {
                     "type": "string"
+                },
+                "step_discount_amount": {
+                    "description": "sum of the lines' ส่วนลด 2",
+                    "type": "number"
                 },
                 "supplier_id": {
                     "type": "integer"
@@ -21337,6 +21551,10 @@ const docTemplate = `{
                     "type": "boolean"
                 },
                 "vat_amount": {
+                    "type": "number"
+                },
+                "vat_amount_manual": {
+                    "description": "null = VAT calculated (migration 073)",
                     "type": "number"
                 },
                 "warehouse_address": {
@@ -22353,6 +22571,10 @@ const docTemplate = `{
                 },
                 "user_id": {
                     "type": "integer"
+                },
+                "username": {
+                    "description": "Username: what the prints show in the signature box (approval by user ID, no signature images — 2026-11-26).",
+                    "type": "string"
                 }
             }
         },

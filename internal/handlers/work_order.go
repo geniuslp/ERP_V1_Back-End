@@ -1778,8 +1778,8 @@ func (h *WorkOrderHandler) fillWOPrintSignature(ctx context.Context, id int64, w
 	var approvedByID *int64
 	var approvedByName, approvedBySigPath, approvedBySigMime, fbName, fbSigPath, fbSigMime *string
 	if err := h.db.QueryRow(ctx, `
-		SELECT al.action_at, al.action_by, au.full_name, au.signature_path, au.signature_mime,
-		       fb.full_name, fb.signature_path, fb.signature_mime
+		SELECT al.action_at, al.action_by, au.full_name, au.username, NULL::text,
+		       fb.full_name, fb.username, NULL::text
 		FROM work_order wo
 		LEFT JOIN LATERAL (
 		    SELECT x.action_at, x.action_by FROM (

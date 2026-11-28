@@ -29,6 +29,7 @@ type MenuRow struct {
 	MenuName  string     `json:"menu_name"`
 	MenuPath  *string    `json:"menu_path"`
 	SortOrder int        `json:"sort_order"`
+	IsActive  bool       `json:"is_active"` // /menus lists inactive menus too (Permission Matrix); pickers filter on this
 	CreatedAt time.Time  `json:"created_at"`
 	UpdatedAt time.Time  `json:"updated_at"`
 	Children  []*MenuRow `json:"children,omitempty"`
@@ -113,7 +114,7 @@ func (r *RoleMenuPermissionRepo) BatchUpsert(ctx context.Context, inputs []Upser
 
 func (r *RoleMenuPermissionRepo) ListMenus(ctx context.Context) ([]MenuRow, error) {
 	rows, err := r.db.Query(ctx, `
-		SELECT id, parent_id, menu_code, menu_name, menu_path, sort_order, created_at, updated_at
+		SELECT id, parent_id, menu_code, menu_name, menu_path, sort_order, COALESCE(is_active, false), created_at, updated_at
 		FROM menus
 		ORDER BY sort_order, menu_code`)
 	if err != nil {
@@ -124,7 +125,7 @@ func (r *RoleMenuPermissionRepo) ListMenus(ctx context.Context) ([]MenuRow, erro
 	var all []MenuRow
 	for rows.Next() {
 		var m MenuRow
-		if err := rows.Scan(&m.ID, &m.ParentID, &m.MenuCode, &m.MenuName, &m.MenuPath, &m.SortOrder, &m.CreatedAt, &m.UpdatedAt); err != nil {
+		if err := rows.Scan(&m.ID, &m.ParentID, &m.MenuCode, &m.MenuName, &m.MenuPath, &m.SortOrder, &m.IsActive, &m.CreatedAt, &m.UpdatedAt); err != nil {
 			return nil, err
 		}
 		all = append(all, m)

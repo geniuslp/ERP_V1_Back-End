@@ -492,7 +492,7 @@ func (h *PettyCashHandler) getByID(ctx context.Context, id int64) (*models.Petty
 		       pc.created_at, pc.updated_at, pc.created_by, pc.updated_by,
 		       pc.doc_type, pc.branch_code, pc.payee_emp_code, pc.payee_name, pc.project_code, pc.project_name,
 		       pc.order_type, pc.dept_code, pc.dept_name, pc.ref_doc_no, pc.approver_remarks,
-		       u.full_name AS requested_by_name, u.username AS requested_by_username, au.full_name AS approver_name,
+		       u.full_name AS requested_by_name, u.username AS requested_by_username, au.full_name AS approver_name, au.username AS approver_username,
 		       (SELECT MAX(al.action_at) FROM approval_log al
 		         WHERE al.doc_type = 'PETTY_CASH' AND al.doc_id = pc.id AND al.action = 'APPROVE') AS approved_at
 		FROM petty_cash_requisition pc
@@ -507,7 +507,7 @@ func (h *PettyCashHandler) getByID(ctx context.Context, id int64) (*models.Petty
 		&pc.CreatedAt, &pc.UpdatedAt, &pc.CreatedBy, &pc.UpdatedBy,
 		&pc.DocType, &pc.BranchCode, &pc.PayeeEmpCode, &pc.PayeeName, &pc.ProjectCode, &pc.ProjectName,
 		&pc.OrderType, &pc.DeptCode, &pc.DeptName, &pc.RefDocNo, &pc.ApproverRemarks,
-		&pc.RequestedByName, &pc.RequestedByUsername, &pc.ApproverName, &pc.ApprovedAt,
+		&pc.RequestedByName, &pc.RequestedByUsername, &pc.ApproverName, &pc.ApproverUsername, &pc.ApprovedAt,
 	)
 	if err != nil {
 		return nil, err
@@ -647,6 +647,12 @@ func (h *PettyCashHandler) List(c *fiber.Ctx) error {
 		args = append(args, f.DateTo)
 		i++
 	}
+	switch strings.ToUpper(f.PaymentStatus) {
+	case "PAID":
+		where += " AND " + pcPaymentStatusSQL + " = 'PAID'"
+	case "UNPAID":
+		where += " AND " + pcPaymentStatusSQL + " <> 'PAID'"
+	}
 
 	ctx := context.Background()
 
@@ -674,7 +680,8 @@ func (h *PettyCashHandler) List(c *fiber.Ctx) error {
 		         + CASE WHEN pc.project_code IS NOT NULL AND NOT (pc.project_code = ANY(COALESCE(agg.project_codes, '{}'))) THEN 1 ELSE 0 END AS project_count,
 		       agg.supplier_names, COALESCE(agg.supplier_count, 0),
 		       COALESCE(agg.wht, 0), COALESCE(agg.amount, 0),
-		       COALESCE(agg.amount, 0) + COALESCE(agg.vat, 0) - COALESCE(agg.wht, 0) AS net_value
+		       COALESCE(agg.amount, 0) + COALESCE(agg.vat, 0) - COALESCE(agg.wht, 0) AS net_value,
+		       `+pcPaidSQL+`, `+pcPaymentStatusSQL+`
 		FROM petty_cash_requisition pc
 		LEFT JOIN users u ON u.id = pc.requested_by
 		LEFT JOIN users au ON au.id = pc.approver_id
@@ -721,6 +728,7 @@ func (h *PettyCashHandler) List(c *fiber.Ctx) error {
 			&pc.ProjectCodes,
 			&pc.ProjectDisplayCode, &pc.ProjectDisplayName, &pc.ProjectCount,
 			&pc.SupplierNames, &pc.SupplierCount, &pc.WhtTotal, &pc.Amount, &pc.NetValue,
+			&pc.PaidAmount, &pc.PaymentStatus,
 		); err != nil {
 			return err
 		}
@@ -1542,3 +1550,15 @@ func (h *PettyCashHandler) Cancel(c *fiber.Ctx) error {
 
 	return c.JSON(fiber.Map{"success": true, "message": "petty cash requisition cancelled"})
 }
+
+// pcPaidSQL / pcPaymentStatusSQL: a petty cash document's paid total (payment_log doc_type 'PC', reversal
+// rows included) and UNPAID | PARTIAL | PAID against its net value (sum of lines' amount - discount + VAT
+// - WHT, the same figure as the list's net_value) — same rule as paymentStatusFor. They need alias pc.
+const pcPaidSQL = `COALESCE((SELECT SUM(pl.amount_paid) FROM payment_log pl WHERE pl.doc_type = 'PC' AND pl.doc_id = pc.id), 0)::float8`
+
+const pcPaymentStatusSQL = `(CASE
+		WHEN ROUND(` + pcPaidSQL + `::numeric, 2) = 0 THEN 'UNPAID'
+		WHEN ` + pcPaidSQL + ` >= COALESCE((SELECT SUM(COALESCE(l.amount, l.qty * l.unit_price) - COALESCE(l.line_discount, 0)
+		         + COALESCE(l.line_vat, 0) - COALESCE(l.line_wht, 0))
+		       FROM petty_cash_requisition_line l WHERE l.pc_id = pc.id), 0) - 0.01 THEN 'PAID'
+		ELSE 'PARTIAL' END)`

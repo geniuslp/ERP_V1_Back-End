@@ -860,6 +860,8 @@ func (h *POHandler) Get(c *fiber.Ctx) error {
 		       s.contact_email, s.contact_phone,
 		       pr.pr_no, w.address, pj.project_name, po.dept_code, dpt.dept_name,
 		       (SELECT COUNT(*) FROM po_edit_log pel WHERE pel.po_id = po.id),
+		       po.special_discount_type, po.special_discount_value::float8, po.special_discount_avg, po.special_discount_amount::float8, po.step_discount_amount::float8,
+		       po.vat_amount_manual::float8,
 		       `+poApprovalSignatureSelect+`
 		FROM purchase_order po
 		LEFT JOIN users u ON u.id = po.requested_by
@@ -892,6 +894,8 @@ func (h *POHandler) Get(c *fiber.Ctx) error {
 		&po.ContactEmail, &po.ContactPhone,
 		&po.PRNo, &po.WarehouseAddress, &po.ProjectName, &po.DeptCode, &po.DeptName,
 		&po.RevisionRound,
+		&po.SpecialDiscountType, &po.SpecialDiscountValue, &po.SpecialDiscountAvg, &po.SpecialDiscountAmount, &po.StepDiscountAmount,
+		&po.VATAmountManual,
 		&approvedAt, &approvedByID, &approvedByName, &approvedBySigPath, &approvedBySigMime,
 		&fallbackApproverName, &fallbackApproverSigPath, &fallbackApproverSigMime); err != nil {
 		return fiber.NewError(fiber.StatusNotFound, "PO not found")
@@ -923,7 +927,8 @@ func (h *POHandler) Get(c *fiber.Ctx) error {
 		       un.unit_name,
 		       ` + costCodeSQL("csub","cj","cg","csg") + ` AS cost_code_full,
 		       ` + costCodeMainSQL("csub","cj","cg") + ` AS cost_code_main,
-		       csg.subgroup_code AS cost_code_sub
+		       csg.subgroup_code AS cost_code_sub,
+		       COALESCE(pol.special_disc_alloc, 0)::float8, COALESCE(pol.discount2, 0)::float8, COALESCE(pol.step_disc_amt, 0)::float8, COALESCE(pol.discount3, 0)::float8
 		FROM purchase_order_line pol
 		LEFT JOIN material_code mc ON mc.mat_code = pol.mat_code
 		LEFT JOIN unit          un ON un.id = mc.unit_id
@@ -946,7 +951,7 @@ func (h *POHandler) Get(c *fiber.Ctx) error {
 				&l.LineVAT, &l.LineWHT, &l.LineNet, &l.WhtRate, &l.Amount, &l.Description, &l.Remarks, &l.Status,
 				&l.CostSubgroupID, &l.CostCode, &l.CostSubgroupName,
 				&l.MatName, &l.SpecDescription, &l.BrandName, &l.CurrentStock, &l.PRLineQtyReserved,
-				&l.UnitName, &l.CostCodeFull, &l.CostCodeMain, &l.CostCodeSub)
+				&l.UnitName, &l.CostCodeFull, &l.CostCodeMain, &l.CostCodeSub, &l.SpecialDiscAlloc, &l.Discount2, &l.StepDiscAmt, &l.Discount3)
 			l.SpecName = l.SpecDescription
 			po.Lines = append(po.Lines, l)
 		}
@@ -1420,46 +1425,21 @@ func (h *POHandler) createPOTx(ctx context.Context, userID int64, req models.Cre
 	// Totals and per-line discount/VAT/WHT are always computed server-side, never
 	// trusted from the request — only the use_discount/discount_type/use_vat/use_wht
 	// flags and per-line discount/wht_rate inputs come from the client.
-	type lineCalc struct {
-		base, discAmt, afterDisc, vatAmt, whtAmt, net float64
-		discType                                      string
-	}
-	calcs := make([]lineCalc, len(req.Lines))
-	var discountAmount, whtAmount float64
+	calcIn := make([]poCalcLine, len(req.Lines))
 	for i, l := range req.Lines {
-		lc := lineCalc{base: l.QtyOrdered * l.UnitPrice}
-		lc.discType = l.DiscType
-		if lc.discType == "" {
-			lc.discType = "pct"
-		}
-		if useDiscount && l.Discount != 0 {
-			if lc.discType == "amt" {
-				lc.discAmt = l.Discount
-			} else {
-				lc.discAmt = lc.base * l.Discount / 100
-			}
-		}
-		lc.afterDisc = lc.base - lc.discAmt
-		if useVAT {
-			lc.vatAmt = lc.afterDisc * 0.07
-		}
-		if useWHT && l.WhtRate != nil {
-			lc.whtAmt = lc.afterDisc * (*l.WhtRate) / 100
-		}
-		lc.net = lc.afterDisc + lc.vatAmt - lc.whtAmt
-		calcs[i] = lc
-
-		totalAmount += lc.base
-		discountAmount += lc.discAmt
-		whtAmount += lc.whtAmt
+		calcIn[i] = poCalcLine{Qty: l.QtyOrdered, UnitPrice: l.UnitPrice, Discount: l.Discount, Discount2: l.Discount2, Discount3: l.Discount3, DiscType: l.DiscType, WhtRate: l.WhtRate}
 	}
-	vatAmount = totalAmount - discountAmount
-	if useVAT {
-		vatAmount *= 0.07
-	} else {
-		vatAmount = 0
+	special := specialDiscFromReq(req.SpecialDiscountType, req.SpecialDiscountValue, req.SpecialDiscountAvg)
+	calcs, tot, err := calcPOLines(calcIn, useDiscount, useVAT, useWHT, special)
+	if err != nil {
+		return 0, "", nil, 0, 0, 0, err
 	}
-	netAmount = totalAmount - discountAmount + vatAmount - whtAmount
+	vatManual, err := applyManualVAT(&tot, useVAT, req.VATAmountManual)
+	if err != nil {
+		return 0, "", nil, 0, 0, 0, err
+	}
+	totalAmount, vatAmount, netAmount = tot.total, tot.vat, tot.net
+	discountAmount, whtAmount := tot.discount, tot.wht
 
 	log.Printf("DEBUG createPOTx: about to INSERT with req.OrderType=%q req.PRID=%v", req.OrderType, req.PRID)
 	err = tx.QueryRow(ctx, `
@@ -1467,13 +1447,16 @@ func (h *POHandler) createPOTx(ctx context.Context, userID int64, req models.Cre
 		  (po_no, po_date, supplier_id, pr_id, rfq_id, location_text, warehouse_code, project_code, requested_by, approver_id, ref, currency,
 		   total_amount, vat_amount, net_amount, expected_date,
 		   use_discount, discount_type, discount_amount, use_vat, use_wht, wht_amount,
-		   status, order_type, job_code, payment_terms, remarks, receiver_name, receiver_phone, created_by, dept_code)
-		VALUES ($1,CURRENT_DATE,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30)
+		   status, order_type, job_code, payment_terms, remarks, receiver_name, receiver_phone, created_by, dept_code,
+		   special_discount_type, special_discount_value, special_discount_avg, special_discount_amount, step_discount_amount, vat_amount_manual)
+		VALUES ($1,CURRENT_DATE,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,
+		        $31,$32,$33,$34,$35,$36)
 		RETURNING id`,
 		poNo, req.SupplierID, req.PRID, req.RFQID, req.LocationText, warehouseCode, projectCode, requestedBy, req.ApproverID, req.Ref, req.Currency,
 		totalAmount, vatAmount, netAmount, req.ExpectedDate,
 		useDiscount, discountType, discountAmount, useVAT, useWHT, whtAmount,
 		status, req.OrderType, *jobCode, req.PaymentTerms, req.Remarks, req.ReceiverName, req.ReceiverPhone, userID, req.DeptCode,
+		special.Type, special.Value, special.Avg, tot.special, tot.step, vatManual,
 	).Scan(&poID)
 	if err != nil {
 		var pgErr *pgconn.PgError
@@ -1508,11 +1491,11 @@ func (h *POHandler) createPOTx(ctx context.Context, userID int64, req models.Cre
 			INSERT INTO purchase_order_line
 			  (po_id, line_no, mat_code, pr_line_id, qty_ordered, unit_price, disc_type,
 			   discount, line_discount, line_vat, line_wht, line_net, wht_rate,
-			   description, remarks, status, cost_subgroup_id)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'OPEN',$16)`,
+			   description, remarks, status, cost_subgroup_id, special_disc_alloc, discount2, step_disc_amt, discount3)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'OPEN',$16,$17,$18,$19,$20)`,
 			poID, i+1, line.MatCode, line.PRLineID, line.QtyOrdered, line.UnitPrice, lc.discType,
 			line.Discount, lc.discAmt, lc.vatAmt, lc.whtAmt, lc.net, line.WhtRate,
-			desc, line.Remarks, costSubgroupID,
+			desc, line.Remarks, costSubgroupID, lc.specialAlloc, line.Discount2, lc.stepAmt, line.Discount3,
 		); err != nil {
 			if pgErr, ok := err.(*pgconn.PgError); ok && pgErr.Code == "23503" {
 				return 0, "", nil, 0, 0, 0, fiber.NewError(fiber.StatusBadRequest, fmt.Sprintf("lines[%d]: invalid mat_code or pr_line_id", i))
@@ -1961,46 +1944,21 @@ func (h *POHandler) Update(c *fiber.Ctx) error {
 		discountType = *req.DiscountType
 	}
 
-	type lineCalc struct {
-		base, discAmt, afterDisc, vatAmt, whtAmt, net float64
-		discType                                      string
-	}
-	calcs := make([]lineCalc, len(req.Lines))
-	var totalAmount, discountAmount, whtAmount float64
+	calcIn := make([]poCalcLine, len(req.Lines))
 	for i, l := range req.Lines {
-		lc := lineCalc{base: l.QtyOrdered * l.UnitPrice}
-		lc.discType = l.DiscType
-		if lc.discType == "" {
-			lc.discType = "pct"
-		}
-		if useDiscount && l.Discount != 0 {
-			if lc.discType == "amt" {
-				lc.discAmt = l.Discount
-			} else {
-				lc.discAmt = lc.base * l.Discount / 100
-			}
-		}
-		lc.afterDisc = lc.base - lc.discAmt
-		if useVAT {
-			lc.vatAmt = lc.afterDisc * 0.07
-		}
-		if useWHT && l.WhtRate != nil {
-			lc.whtAmt = lc.afterDisc * (*l.WhtRate) / 100
-		}
-		lc.net = lc.afterDisc + lc.vatAmt - lc.whtAmt
-		calcs[i] = lc
-
-		totalAmount += lc.base
-		discountAmount += lc.discAmt
-		whtAmount += lc.whtAmt
+		calcIn[i] = poCalcLine{Qty: l.QtyOrdered, UnitPrice: l.UnitPrice, Discount: l.Discount, Discount2: l.Discount2, Discount3: l.Discount3, DiscType: l.DiscType, WhtRate: l.WhtRate}
 	}
-	vatAmount := totalAmount - discountAmount
-	if useVAT {
-		vatAmount *= 0.07
-	} else {
-		vatAmount = 0
+	special := specialDiscFromReq(req.SpecialDiscountType, req.SpecialDiscountValue, req.SpecialDiscountAvg)
+	calcs, tot, calcErr := calcPOLines(calcIn, useDiscount, useVAT, useWHT, special)
+	if calcErr != nil {
+		return calcErr
 	}
-	netAmount := totalAmount - discountAmount + vatAmount - whtAmount
+	vatManual, calcErr := applyManualVAT(&tot, useVAT, req.VATAmountManual)
+	if calcErr != nil {
+		return calcErr
+	}
+	totalAmount, discountAmount, whtAmount := tot.total, tot.discount, tot.wht
+	vatAmount, netAmount := tot.vat, tot.net
 
 	if _, err := tx.Exec(ctx, `
 		UPDATE purchase_order SET
@@ -2010,6 +1968,8 @@ func (h *POHandler) Update(c *fiber.Ctx) error {
 		    use_discount=$18, discount_type=$19, discount_amount=$20, use_vat=$21, use_wht=$22, wht_amount=$23,
 		    order_type=$24, job_code=$25, receiver_name=$26, receiver_phone=$27,
 		    dept_code=$30,
+		    special_discount_type=$31, special_discount_value=$32, special_discount_avg=$33, special_discount_amount=$34, step_discount_amount=$35,
+		    vat_amount_manual=$36,
 		    updated_at=NOW(), updated_by=$28, last_edited_at=NOW(), last_edited_by=$28
 		WHERE id=$29`,
 		req.SupplierID, req.PRID, req.RFQID, req.LocationText, warehouseCode, projectCode, requestedBy, req.ApproverID, req.Ref,
@@ -2018,6 +1978,7 @@ func (h *POHandler) Update(c *fiber.Ctx) error {
 		useDiscount, discountType, discountAmount, useVAT, useWHT, whtAmount,
 		orderType, *jobCode, req.ReceiverName, req.ReceiverPhone,
 		claims.UserID, poID, deptCode,
+		special.Type, special.Value, special.Avg, tot.special, tot.step, vatManual,
 	); err != nil {
 		if pgErr, ok := err.(*pgconn.PgError); ok && pgErr.Code == "23503" {
 			detail := "invalid supplier_id, pr_id, rfq_id, warehouse_code or project_code"
@@ -2069,11 +2030,11 @@ func (h *POHandler) Update(c *fiber.Ctx) error {
 			INSERT INTO purchase_order_line
 			  (po_id, line_no, mat_code, pr_line_id, qty_ordered, unit_price, disc_type,
 			   discount, line_discount, line_vat, line_wht, line_net, wht_rate,
-			   description, remarks, status, cost_subgroup_id)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'OPEN',$16)`,
+			   description, remarks, status, cost_subgroup_id, special_disc_alloc, discount2, step_disc_amt, discount3)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'OPEN',$16,$17,$18,$19,$20)`,
 			poID, i+1, line.MatCode, line.PRLineID, line.QtyOrdered, line.UnitPrice, lc.discType,
 			line.Discount, lc.discAmt, lc.vatAmt, lc.whtAmt, lc.net, line.WhtRate,
-			desc, line.Remarks, costSubgroupID,
+			desc, line.Remarks, costSubgroupID, lc.specialAlloc, line.Discount2, lc.stepAmt, line.Discount3,
 		); err != nil {
 			if pgErr, ok := err.(*pgconn.PgError); ok && pgErr.Code == "23503" {
 				return fiber.NewError(fiber.StatusBadRequest, fmt.Sprintf("lines[%d]: invalid mat_code or pr_line_id", i))
@@ -2470,46 +2431,21 @@ func (h *POHandler) EditApprovedPO(c *fiber.Ctx) error {
 		discountType = *req.DiscountType
 	}
 
-	type lineCalc struct {
-		base, discAmt, afterDisc, vatAmt, whtAmt, net float64
-		discType                                      string
-	}
-	calcs := make([]lineCalc, len(req.Lines))
-	var totalAmount, discountAmount, whtAmount float64
+	calcIn := make([]poCalcLine, len(req.Lines))
 	for i, l := range req.Lines {
-		lc := lineCalc{base: l.QtyOrdered * l.UnitPrice}
-		lc.discType = l.DiscType
-		if lc.discType == "" {
-			lc.discType = "pct"
-		}
-		if useDiscount && l.Discount != 0 {
-			if lc.discType == "amt" {
-				lc.discAmt = l.Discount
-			} else {
-				lc.discAmt = lc.base * l.Discount / 100
-			}
-		}
-		lc.afterDisc = lc.base - lc.discAmt
-		if useVAT {
-			lc.vatAmt = lc.afterDisc * 0.07
-		}
-		if useWHT && l.WhtRate != nil {
-			lc.whtAmt = lc.afterDisc * (*l.WhtRate) / 100
-		}
-		lc.net = lc.afterDisc + lc.vatAmt - lc.whtAmt
-		calcs[i] = lc
-
-		totalAmount += lc.base
-		discountAmount += lc.discAmt
-		whtAmount += lc.whtAmt
+		calcIn[i] = poCalcLine{Qty: l.QtyOrdered, UnitPrice: l.UnitPrice, Discount: l.Discount, Discount2: l.Discount2, Discount3: l.Discount3, DiscType: l.DiscType, WhtRate: l.WhtRate}
 	}
-	vatAmount := totalAmount - discountAmount
-	if useVAT {
-		vatAmount *= 0.07
-	} else {
-		vatAmount = 0
+	special := specialDiscFromReq(req.SpecialDiscountType, req.SpecialDiscountValue, req.SpecialDiscountAvg)
+	calcs, tot, calcErr := calcPOLines(calcIn, useDiscount, useVAT, useWHT, special)
+	if calcErr != nil {
+		return calcErr
 	}
-	netAmount := totalAmount - discountAmount + vatAmount - whtAmount
+	vatManual, calcErr := applyManualVAT(&tot, useVAT, req.VATAmountManual)
+	if calcErr != nil {
+		return calcErr
+	}
+	totalAmount, discountAmount, whtAmount := tot.total, tot.discount, tot.wht
+	vatAmount, netAmount := tot.vat, tot.net
 
 	if _, err := tx.Exec(ctx, `
 		UPDATE purchase_order SET
@@ -2518,12 +2454,15 @@ func (h *POHandler) EditApprovedPO(c *fiber.Ctx) error {
 		    payment_terms=$8, remarks=$9, receiver_name=$10, receiver_phone=$11, total_amount=$12, vat_amount=$13, net_amount=$14,
 		    use_discount=$15, discount_type=$16, discount_amount=$17, use_vat=$18, use_wht=$19, wht_amount=$20,
 		    approver_id=COALESCE($23, approver_id),
+		    special_discount_type=$24, special_discount_value=$25, special_discount_avg=$26, special_discount_amount=$27, step_discount_amount=$28,
+		    vat_amount_manual=$29,
 		    status='PENDING_REAPPROVAL', updated_at=NOW(), updated_by=$21, last_edited_at=NOW(), last_edited_by=$21
 		WHERE id=$22`,
 		req.SupplierID, req.LocationText, req.ProjectCode, req.RequestedBy, req.WarehouseCode, req.Currency, req.ExpectedDate,
 		req.PaymentTerms, req.Remarks, req.ReceiverName, req.ReceiverPhone, totalAmount, vatAmount, netAmount,
 		useDiscount, discountType, discountAmount, useVAT, useWHT, whtAmount,
 		claims.UserID, poID, newApproverID,
+		special.Type, special.Value, special.Avg, tot.special, tot.step, vatManual,
 	); err != nil {
 		return fiber.NewError(fiber.StatusInternalServerError, "failed to update PO: "+err.Error())
 	}
@@ -2696,11 +2635,11 @@ func (h *POHandler) EditApprovedPO(c *fiber.Ctx) error {
 				INSERT INTO purchase_order_line
 				  (po_id, line_no, mat_code, pr_line_id, qty_ordered, unit_price, disc_type,
 				   discount, line_discount, line_vat, line_wht, line_net, wht_rate,
-				   description, remarks, status, cost_subgroup_id)
-				VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'OPEN',$16)`,
+				   description, remarks, status, cost_subgroup_id, special_disc_alloc, discount2, step_disc_amt, discount3)
+				VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'OPEN',$16,$17,$18,$19,$20)`,
 				poID, lineNo, line.MatCode, line.PRLineID, line.QtyOrdered, line.UnitPrice, lc.discType,
 				line.Discount, lc.discAmt, lc.vatAmt, lc.whtAmt, lc.net, line.WhtRate,
-				d.desc, line.Remarks, costSubgroupID,
+				d.desc, line.Remarks, costSubgroupID, lc.specialAlloc, line.Discount2, lc.stepAmt, line.Discount3,
 			); err != nil {
 				if pgErr, ok := err.(*pgconn.PgError); ok && pgErr.Code == "23503" {
 					return fiber.NewError(fiber.StatusBadRequest, fmt.Sprintf("lines[%d]: invalid mat_code or pr_line_id", i))
@@ -2727,11 +2666,11 @@ func (h *POHandler) EditApprovedPO(c *fiber.Ctx) error {
 			UPDATE purchase_order_line SET
 			    line_no=$1, mat_code=$2, pr_line_id=$3, qty_ordered=$4, unit_price=$5, disc_type=$6,
 			    discount=$7, line_discount=$8, line_vat=$9, line_wht=$10, line_net=$11, wht_rate=$12,
-			    description=$13, remarks=$14, status=$15, cost_subgroup_id=$16
+			    description=$13, remarks=$14, status=$15, cost_subgroup_id=$16, special_disc_alloc=$18, discount2=$19, step_disc_amt=$20, discount3=$21
 			WHERE id=$17`,
 			lineNo, line.MatCode, line.PRLineID, line.QtyOrdered, line.UnitPrice, lc.discType,
 			line.Discount, lc.discAmt, lc.vatAmt, lc.whtAmt, lc.net, line.WhtRate,
-			d.desc, line.Remarks, lineStatus, costSubgroupID, el.ID,
+			d.desc, line.Remarks, lineStatus, costSubgroupID, el.ID, lc.specialAlloc, line.Discount2, lc.stepAmt, line.Discount3,
 		); err != nil {
 			if pgErr, ok := err.(*pgconn.PgError); ok && pgErr.Code == "23503" {
 				return fiber.NewError(fiber.StatusBadRequest, fmt.Sprintf("lines[%d]: invalid mat_code or pr_line_id", i))
@@ -3307,6 +3246,9 @@ type poPrintItem struct {
 	// per-line discount on the printed Total. Renamed/added to match.
 	Disc     float64 `json:"disc"`
 	DiscType string  `json:"discType"`
+	// Disc2 / Disc3: ส่วนลดที่ 2 / 3 (%), printed after Disc as "5% + 3% + 2%".
+	Disc2 float64 `json:"disc2"`
+	Disc3 float64 `json:"disc3"`
 	VatPct   float64 `json:"vatPct"`
 	WhtPct   float64 `json:"whtPct"`
 }
@@ -3343,6 +3285,10 @@ type poPrintData struct {
 	Supplier      poPrintSupplier `json:"supplier"`
 	Items         []poPrintItem   `json:"items"`
 	ExtraDiscAmt  float64         `json:"extraDiscAmt"`
+	// SpecialDiscAmt: the PO's whole Special Discount (end-of-bill, migration 066). When it is averaged into the
+	// lines it is taken back out of ExtraDiscAmt (discount_amount) so the print never counts it twice.
+	// ส่วนลดที่ 2 / 3 are not in it: the print takes them off each line's Total from Disc2 / Disc3.
+	SpecialDiscAmt float64 `json:"specialDiscAmt"`
 	ShippingAmt   float64         `json:"shippingAmt"`
 	VatAmt        float64         `json:"vatAmt"`
 	WhtAmt        float64         `json:"whtAmt"`
@@ -3388,6 +3334,9 @@ func (h *POHandler) PrintData(c *fiber.Ctx) error {
 		poPaymentTerms              *string
 		remarks                     *string
 		discountAmount              *float64
+		specialAmount               float64
+		specialAvg                  bool
+		specialOnly                 float64
 		vatAmount, whtAmount        float64
 		totalAmount, netAmount      float64
 		useDiscount, useVat, useWht *bool
@@ -3418,6 +3367,7 @@ func (h *POHandler) PrintData(c *fiber.Ctx) error {
 		       po.receiver_name, po.receiver_phone, po.job_code, po.ref,
 		       po.payment_terms, po.remarks, po.discount_amount, po.use_discount, po.use_vat, po.use_wht,
 		       po.vat_amount, po.wht_amount, po.total_amount, po.net_amount,
+		       COALESCE(po.special_discount_amount, 0)::float8, COALESCE(po.special_discount_avg, false), COALESCE(po.special_discount_amount, 0)::float8,
 		       pr.pr_no,
 		       s.supplier_name, s.address, s.payment_terms, s.contact_name, s.contact_phone, s.sales_person, s.sales_person_phone,
 		       (SELECT COUNT(*) FROM po_edit_log pel WHERE pel.po_id = po.id),
@@ -3435,7 +3385,7 @@ func (h *POHandler) PrintData(c *fiber.Ctx) error {
 	).Scan(&poNo, &poDate, &expectedDate, &projectCode, &projectName, &locationText,
 		&receiverName, &receiverPhone, &jobCode, &poRef,
 		&poPaymentTerms, &remarks, &discountAmount, &useDiscount, &useVat, &useWht,
-		&vatAmount, &whtAmount, &totalAmount, &netAmount,
+		&vatAmount, &whtAmount, &totalAmount, &netAmount, &specialAmount, &specialAvg, &specialOnly,
 		&prNo,
 		&supplierName, &supplierAddress, &supplierPaymentTerms, &supplierContactName, &supplierContactPhone, &supplierSalesPerson, &supplierSalesPersonPhone,
 		&revisionRound,
@@ -3454,7 +3404,7 @@ func (h *POHandler) PrintData(c *fiber.Ctx) error {
 
 	rows, err := h.db.Query(ctx, `
 		SELECT pol.line_no, pol.mat_code, pol.description, pol.qty_ordered, pol.unit_price,
-		       pol.discount, pol.disc_type, pol.wht_rate, mn.mat_name, u.unit_name,
+		       pol.discount, pol.disc_type, COALESCE(pol.discount2, 0)::float8, COALESCE(pol.discount3, 0)::float8, pol.wht_rate, mn.mat_name, u.unit_name,
 		       ` + costCodeSQL("csub","cj","cg","csg") + ` AS cost_code,
 		       ss.spec_description, b.brand_name
 		FROM purchase_order_line pol
@@ -3484,6 +3434,8 @@ func (h *POHandler) PrintData(c *fiber.Ctx) error {
 			unitPrice   float64
 			discount    *float64
 			discType    string
+			disc2       float64
+			disc3       float64
 			whtRate     *float64
 			matName     *string
 			unitName    *string
@@ -3491,7 +3443,7 @@ func (h *POHandler) PrintData(c *fiber.Ctx) error {
 			specDesc    *string
 			brandName   *string
 		)
-		if err := rows.Scan(&lineNo, &matCode, &description, &qty, &unitPrice, &discount, &discType, &whtRate, &matName, &unitName, &costCode, &specDesc, &brandName); err != nil {
+		if err := rows.Scan(&lineNo, &matCode, &description, &qty, &unitPrice, &discount, &discType, &disc2, &disc3, &whtRate, &matName, &unitName, &costCode, &specDesc, &brandName); err != nil {
 			return err
 		}
 
@@ -3530,6 +3482,8 @@ func (h *POHandler) PrintData(c *fiber.Ctx) error {
 			PricePerUnit: unitPrice,
 			Disc:         derefFloat(discount),
 			DiscType:     discType,
+			Disc2:        disc2,
+			Disc3:        disc3,
 			VatPct:       0, // no per-line VAT rate column exists; PO-level VAT is a flat 7% (see handler notes)
 			WhtPct:       derefFloat(whtRate),
 		})
@@ -3572,7 +3526,8 @@ func (h *POHandler) PrintData(c *fiber.Ctx) error {
 			ContactPhone: supplierSalesPersonPhone,
 		},
 		Items:             items,
-		ExtraDiscAmt:      derefFloat(discountAmount),
+		ExtraDiscAmt:      derefFloat(discountAmount) - avgSpecial(specialOnly, specialAvg),
+		SpecialDiscAmt:    specialAmount,
 		ShippingAmt:       0,
 		VatAmt:            vatAmount,
 		WhtAmt:            whtAmount,
@@ -3780,8 +3735,7 @@ func firstNonNil(vals ...*string) *string {
 
 // poApprovalSignatureJoins is the shared SQL fragment resolving "who actually approved this PO"
 // — appended after a query's other JOINs, referencing the `po` alias. Selects (in order):
-// al.action_at, al.action_by, au.full_name, au.signature_path, au.signature_mime,
-// fb.full_name, fb.signature_path, fb.signature_mime — 8 columns, matching
+// al.action_at, al.action_by, au.full_name, au.username, NULL, fb.full_name, fb.username, NULL — 8 columns, matching
 // resolvePOApprovalSignature's parameters 1:1. Shared by POHandler.Get and POHandler.PrintData
 // so the two never drift apart.
 const poApprovalSignatureJoins = `
@@ -3797,50 +3751,45 @@ const poApprovalSignatureJoins = `
 		LEFT JOIN users au ON au.id = al.action_by
 		LEFT JOIN users fb ON fb.id = po.approver_id`
 
-const poApprovalSignatureSelect = `al.action_at, al.action_by, au.full_name, au.signature_path, au.signature_mime,
-		       fb.full_name, fb.signature_path, fb.signature_mime`
+// The two NULL columns are where the signature mime types used to be (signature images are no longer
+// printed — approval is shown by user ID); kept so every caller's Scan stays 8 columns.
+const poApprovalSignatureSelect = `al.action_at, al.action_by, au.full_name, au.username, NULL::text,
+		       fb.full_name, fb.username, NULL::text`
 
 // resolvePOApprovalSignature builds the approval_signature response value from the raw columns
 // poApprovalSignatureSelect/poApprovalSignatureJoins produce. Returns nil whenever status isn't
-// APPROVED, no approver can be identified, or the approver has no signature file (never errors —
-// a missing/unreadable signature file just means "no signature", not a failure).
+// APPROVED or no approver can be identified. Since 2026-11-26 the prints show the approver's
+// username instead of a signature image, so no signature file is read and signature_data_url is empty.
 // "Approver" = whoever performed the latest APPROVE in approval_log; falls back to
 // po.approver_id (the assigned approver, not necessarily who clicked approve) only when no
 // approval_log row exists at all (old records predating approval_log usage).
 func resolvePOApprovalSignature(
 	status string, approverID *int64,
-	approvedAt *time.Time, approvedByID *int64, approvedByName, approvedBySigPath, approvedBySigMime *string,
-	fallbackName, fallbackSigPath, fallbackSigMime *string,
+	approvedAt *time.Time, approvedByID *int64, approvedByName, approvedByUsername, _ *string,
+	fallbackName, fallbackUsername, _ *string,
 ) *models.UserSignatureInfo {
 	if status != "APPROVED" {
 		return nil
 	}
 
 	var userID int64
-	var fullName, sigPath, sigMime string
+	var fullName, username string
 	if approvedByID != nil {
 		userID = *approvedByID
 		fullName = derefStr(approvedByName)
-		sigPath = derefStr(approvedBySigPath)
-		sigMime = derefStr(approvedBySigMime)
+		username = derefStr(approvedByUsername)
 	} else if approverID != nil {
 		userID = *approverID
 		fullName = derefStr(fallbackName)
-		sigPath = derefStr(fallbackSigPath)
-		sigMime = derefStr(fallbackSigMime)
+		username = derefStr(fallbackUsername)
 	}
 	if userID == 0 {
 		return nil
 	}
-
-	dataURL := loadSignatureDataURL(sigPath, sigMime)
-	if dataURL == "" {
-		return nil
-	}
 	return &models.UserSignatureInfo{
-		UserID:           userID,
-		FullName:         fullName,
-		ApprovedAt:       approvedAt,
-		SignatureDataURL: dataURL,
+		UserID:     userID,
+		FullName:   fullName,
+		Username:   username,
+		ApprovedAt: approvedAt,
 	}
 }

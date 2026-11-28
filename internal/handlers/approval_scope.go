@@ -38,6 +38,10 @@ var approvalScopeDocs = map[string]approvalScopeDoc{
 	"PO":   {"purchase_order", "po_status_log", "po_id", "'PENDING_APPROVAL','PENDING_REAPPROVAL'"},
 	"WO":   {"work_order", "work_order_status_log", "wo_id", "'PENDING_APPROVAL','PENDING_REAPPROVAL'"},
 	"PR":   {"purchase_request", "pr_status_log", "pr_id", "'PENDING_APPROVAL'"},
+	// ERP issue tickets of type NEW_MODULE (068_erp_issue.sql); not part of the Memo/PO/WO/PR badge counts.
+	"ERP_ISSUE": {"erp_issue", "erp_issue_status_log", "issue_id", "'PENDING_APPROVAL'"},
+	// ใบแจ้งซ่อม that need approval (077_repair_request_approval.sql); not part of the badge counts either.
+	"REPAIR": {"repair_request", "repair_request_status_log", "request_id", "'PENDING_APPROVAL'"},
 }
 
 // approvalAssignedSQL: the document is assigned to $user. alias is the document table alias; userIdx is the 1-based

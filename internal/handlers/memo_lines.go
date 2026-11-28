@@ -66,6 +66,21 @@ func claimMemoLines(ctx context.Context, tx pgx.Tx, memoID *int64, selfPRID int6
 		}
 	}
 
+	// A line reduced to 0 on "รายการลดยอด MEMO" can't be put on a PR (unless this PR already held it before).
+	var zeroLineNo int
+	err = tx.QueryRow(ctx, `
+		SELECT ml.line_no FROM memo_line ml
+		WHERE ml.id = ANY($1) AND ml.quantity <= 0
+		  AND NOT EXISTS (SELECT 1 FROM purchase_request_line prl WHERE prl.memo_line_id = ml.id AND prl.pr_id = $2)
+		ORDER BY ml.line_no LIMIT 1`, ids, selfPRID).Scan(&zeroLineNo)
+	if err == nil {
+		return fiber.NewError(fiber.StatusBadRequest,
+			fmt.Sprintf("รายการ Memo ลำดับที่ %d ถูกลดยอดหมดแล้ว ไม่สามารถนำไปเปิด PR ได้", zeroLineNo))
+	}
+	if err != pgx.ErrNoRows {
+		return fiber.NewError(fiber.StatusInternalServerError, "ไม่สามารถตรวจสอบรายการ Memo ได้ กรุณาลองใหม่")
+	}
+
 	var prNo string
 	var lineNo int
 	err = tx.QueryRow(ctx, `
@@ -287,6 +302,8 @@ func (h *MemoHandler) AvailableLines(c *fiber.Ctx) error {
 		Taken       bool    `json:"taken"`
 		TakenByPRID *int64  `json:"taken_by_pr_id"`
 		TakenByPRNo *string `json:"taken_by_pr_no"`
+		// ReducedOut: the whole line was reduced to 0 on "รายการลดยอด MEMO" — nothing left to put on a PR.
+		ReducedOut bool `json:"reduced_out"`
 	}
 	out := []lineOut{}
 	for rows.Next() {
@@ -295,6 +312,10 @@ func (h *MemoHandler) AvailableLines(c *fiber.Ctx) error {
 			return fiber.NewError(fiber.StatusInternalServerError, "ไม่สามารถอ่านรายการ Memo ได้ กรุณาลองใหม่")
 		}
 		l.Taken = l.TakenByPRID != nil
+		if !l.Taken && l.Quantity <= 0 {
+			l.ReducedOut = true
+			l.Taken = true // existing clients disable taken rows, so a reduced-out line can't be ticked
+		}
 		out = append(out, l)
 	}
 	return c.JSON(fiber.Map{"success": true, "data": out})

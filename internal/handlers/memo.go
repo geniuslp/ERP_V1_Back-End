@@ -40,9 +40,9 @@ func (h *MemoHandler) getByID(ctx context.Context, id int64) (*models.Memo, erro
 		       u.username    AS requested_by_username,
 		       au.full_name  AS approver_name,
 		       p.project_name,
-		       u.signature_path, u.signature_mime,
-		       msl.changed_at, msl.changed_by, ab.full_name, ab.signature_path, ab.signature_mime,
-		       au.signature_path, au.signature_mime
+		       u.username, NULL::text,
+		       msl.changed_at, msl.changed_by, ab.full_name, ab.username, NULL::text,
+		       au.username, NULL::text
 		FROM public.memo m
 		JOIN public.users    u  ON u.id  = m.requested_by
 		LEFT JOIN public.users au ON au.id = m.approver_id
@@ -73,14 +73,14 @@ func (h *MemoHandler) getByID(ctx context.Context, id int64) (*models.Memo, erro
 		m.SiteDeliveryDate = &s
 	}
 
-	// requester_signature: same DRAFT exclusion rule as PR.
+	// requester_signature: same DRAFT exclusion rule as PR. The *SigPath columns now carry the users'
+	// usernames (approval is shown by user ID since 2026-11-26, no signature images).
+	_ = requesterSigMime
 	if m.Status != "DRAFT" {
-		if dataURL := loadSignatureDataURL(derefStr(requesterSigPath), derefStr(requesterSigMime)); dataURL != "" {
-			m.RequesterSignature = &models.UserSignatureInfo{
-				UserID:           m.RequestedBy,
-				FullName:         m.RequestedByName,
-				SignatureDataURL: dataURL,
-			}
+		m.RequesterSignature = &models.UserSignatureInfo{
+			UserID:   m.RequestedBy,
+			FullName: m.RequestedByName,
+			Username: derefStr(requesterSigPath),
 		}
 	}
 
@@ -89,26 +89,23 @@ func (h *MemoHandler) getByID(ctx context.Context, id int64) (*models.Memo, erro
 	// approval_log); fall back to memo.approver_id only when no such log row exists.
 	if m.Status == "APPROVED" {
 		var userID int64
-		var fullName, sigPath, sigMime string
+		var fullName, username string
+		_, _ = approvedBySigMime, fallbackApproverSigMime
 		if approvedByID != nil {
 			userID = *approvedByID
 			fullName = derefStr(approvedByName)
-			sigPath = derefStr(approvedBySigPath)
-			sigMime = derefStr(approvedBySigMime)
+			username = derefStr(approvedBySigPath)
 		} else if m.ApproverID != nil {
 			userID = *m.ApproverID
 			fullName = derefStr(m.ApproverName)
-			sigPath = derefStr(fallbackApproverSigPath)
-			sigMime = derefStr(fallbackApproverSigMime)
+			username = derefStr(fallbackApproverSigPath)
 		}
 		if userID != 0 {
-			if dataURL := loadSignatureDataURL(sigPath, sigMime); dataURL != "" {
-				m.ApprovalSignature = &models.UserSignatureInfo{
-					UserID:           userID,
-					FullName:         fullName,
-					ApprovedAt:       approvedAt,
-					SignatureDataURL: dataURL,
-				}
+			m.ApprovalSignature = &models.UserSignatureInfo{
+				UserID:     userID,
+				FullName:   fullName,
+				Username:   username,
+				ApprovedAt: approvedAt,
 			}
 		}
 	}
@@ -275,7 +272,8 @@ func (h *MemoHandler) List(c *fiber.Ctx) error {
 		countJoins = `
 		LEFT JOIN LATERAL (
 		    SELECT COUNT(*)::int AS total_lines,
-		           COUNT(*) FILTER (WHERE EXISTS (
+		           -- a line reduced to 0 (รายการลดยอด MEMO) counts as used: nothing left to put on a PR
+		           COUNT(*) FILTER (WHERE ml.quantity <= 0 OR EXISTS (
 		               SELECT 1 FROM public.purchase_request_line prl
 		               JOIN public.purchase_request pr ON pr.id = prl.pr_id
 		               WHERE prl.memo_line_id = ml.id
@@ -344,12 +342,17 @@ func (h *MemoHandler) List(c *fiber.Ctx) error {
 		       m.site_delivery_date, m.responsible_factory, m.note, m.status,
 		       m.created_at, m.updated_at,
 		       u.full_name   AS requested_by_name,
+		       u.username    AS requested_by_username,
 		       au.full_name  AS approver_name,
+		       au.username   AS approver_username,
+		       eu.username   AS edited_by_username,
 		       p.project_name,
+		       m.is_flagged,
 		       msl.changed_at AS approved_at` + countSelect + `
 		FROM public.memo m
 		JOIN public.users    u  ON u.id  = m.requested_by
 		LEFT JOIN public.users au ON au.id = m.approver_id
+		LEFT JOIN public.users eu ON eu.id = m.edited_by
 		LEFT JOIN public.project  p ON p.project_code  = m.project_code
 		LEFT JOIN LATERAL (
 		    SELECT changed_at
@@ -378,7 +381,8 @@ func (h *MemoHandler) List(c *fiber.Ctx) error {
 			&m.RequestedBy, &m.ApproverID, &m.Department, &m.DeliveryLocation,
 			&siteDeliveryDate, &m.ResponsibleFactory, &m.Note, &m.Status,
 			&m.CreatedAt, &m.UpdatedAt,
-			&m.RequestedByName, &m.ApproverName, &m.ProjectName, &m.ApprovedAt,
+			&m.RequestedByName, &m.RequestedByUsername, &m.ApproverName, &m.ApproverUsername, &m.EditedByUsername, &m.ProjectName,
+			&m.IsFlagged, &m.ApprovedAt,
 		}
 		var totalLines, takenLines, remainingLines int
 		if withCounts {
@@ -694,7 +698,7 @@ func (h *MemoHandler) Update(c *fiber.Ctx) error {
 		UPDATE public.memo
 		SET project_code=$1, job_code=$2, requested_by=$3, approver_id=$4,
 		    department=$5, delivery_location=$6, site_delivery_date=$7, responsible_factory=$8,
-		    note=$9, updated_by=$10, updated_at=NOW()
+		    note=$9, updated_by=$10, edited_by=$10, updated_at=NOW()
 		WHERE id=$11`,
 		req.ProjectCode, jobCode, req.RequestedBy, req.ApproverID,
 		req.Department, req.DeliveryLocation, req.SiteDeliveryDate, req.ResponsibleFactory,
@@ -1107,4 +1111,35 @@ func (h *MemoHandler) Approve(c *fiber.Ctx) error {
 		"success": true,
 		"message": fmt.Sprintf("Memo %s", newStatus),
 	})
+}
+
+// SetFlag godoc
+// @Summary      ติด/เอาธงแดงออกจาก Memo (หน้าตรวจสอบสถานะ)
+// @Tags         Memo
+// @Security     BearerAuth
+// @Accept       json
+// @Produce      json
+// @Param        id    path  int   true  "Memo ID"
+// @Param        body  body  object{is_flagged=bool}  true  "is_flagged"
+// @Router       /memo/{id}/flag [patch]
+func (h *MemoHandler) SetFlag(c *fiber.Ctx) error {
+	id, err := c.ParamsInt("id")
+	if err != nil {
+		return fiber.NewError(fiber.StatusBadRequest, "invalid id")
+	}
+	var req struct {
+		IsFlagged bool `json:"is_flagged"`
+	}
+	if err := c.BodyParser(&req); err != nil {
+		return fiber.NewError(fiber.StatusBadRequest, "invalid request body")
+	}
+	tag, err := h.db.Exec(context.Background(),
+		`UPDATE public.memo SET is_flagged = $1 WHERE id = $2`, req.IsFlagged, id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return fiber.NewError(fiber.StatusNotFound, "memo not found")
+	}
+	return c.JSON(fiber.Map{"success": true, "data": fiber.Map{"id": id, "is_flagged": req.IsFlagged}})
 }

@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/gofiber/fiber/v2"
@@ -28,15 +29,17 @@ type poReportLine struct {
 }
 
 type poReportGroup struct {
-	POID         int64          `json:"po_id"`
-	PONo         string         `json:"po_no"`
-	PODate       *string        `json:"po_date"`
-	Status       string         `json:"status"`
-	SupplierName *string        `json:"supplier_name"`
-	ProjectCode  *string        `json:"project_code"`
-	ProjectName  *string        `json:"project_name"`
-	Subtotal     float64        `json:"subtotal"`
-	Lines        []poReportLine `json:"lines"`
+	DocType       string         `json:"doc_type"`       // PO | WO (po_id / po_no / po_date carry the WO's id / number / date for a WO)
+	DeliveryPlace *string        `json:"delivery_place"` // PO location_text; a WO has none
+	POID          int64          `json:"po_id"`
+	PONo          string         `json:"po_no"`
+	PODate        *string        `json:"po_date"`
+	Status        string         `json:"status"`
+	SupplierName  *string        `json:"supplier_name"`
+	ProjectCode   *string        `json:"project_code"`
+	ProjectName   *string        `json:"project_name"`
+	Subtotal      float64        `json:"subtotal"`
+	Lines         []poReportLine `json:"lines"`
 }
 
 // lineJobSQL: the job of a PO line. The job of its cost code (subject + job letters, mapped to the current job codes)
@@ -73,10 +76,18 @@ func (h *POReportHandler) History(c *fiber.Ctx) error { return h.report(c, false
 func (h *POReportHandler) PendingReceipt(c *fiber.Ctx) error { return h.report(c, true) }
 
 func (h *POReportHandler) report(c *fiber.Ctx, pending bool) error {
-	// The project is mandatory for both reports (the screen validates it too).
-	if strings.TrimSpace(c.Query("project_code")) == "" {
+	// The project is mandatory unless all_projects=true (the screen validates it too).
+	allProjects := c.Query("all_projects") == "true"
+	if !allProjects && strings.TrimSpace(c.Query("project_code")) == "" {
 		return fiber.NewError(fiber.StatusBadRequest, "กรุณาเลือกโครงการ")
 	}
+	// doc_type: PO (default) | WO | ALL. WO has no receiving flow, so the pending-receipt report never lists WOs.
+	docType := strings.ToUpper(strings.TrimSpace(c.Query("doc_type")))
+	if docType != "WO" && docType != "ALL" {
+		docType = "PO"
+	}
+	wantPO := docType == "PO" || docType == "ALL"
+	wantWO := (docType == "WO" || docType == "ALL") && !pending
 	// History: every PO regardless of status (only soft-deleted ones are left out) and every line.
 	where := []string{"po.deleted_at IS NULL"}
 	qtyExpr := "COALESCE(pol.qty_ordered, 0)::float8"
@@ -96,7 +107,7 @@ func (h *POReportHandler) report(c *fiber.Ctx, pending bool) error {
 		args = append(args, v)
 		where = append(where, strings.Replace(cond, "?", fmt.Sprintf("$%d", len(args)), 1))
 	}
-	if v := strings.TrimSpace(c.Query("project_code")); v != "" {
+	if v := strings.TrimSpace(c.Query("project_code")); v != "" && !allProjects {
 		add("po.project_code = ?", v)
 	}
 	if v := strings.TrimSpace(c.Query("supplier_id")); v != "" {
@@ -112,8 +123,11 @@ func (h *POReportHandler) report(c *fiber.Ctx, pending bool) error {
 		add("po.po_date <= ?::date", v)
 	}
 
-	rows, err := h.db.Query(context.Background(), `
-		SELECT po.id, po.po_no, to_char(po.po_date, 'YYYY-MM-DD'), po.status, s.supplier_name, po.project_code, p.project_name,
+	groups := []*poReportGroup{}
+	grand := 0.0
+	if wantPO {
+		rows, err := h.db.Query(context.Background(), `
+		SELECT po.id, po.po_no, to_char(po.po_date, 'YYYY-MM-DD'), po.status, s.supplier_name, po.project_code, p.project_name, po.location_text,
 		       pol.line_no, `+poReportLineJobSQL+`,
 		       `+costCodeSQL("csub", "cj", "cg", "csg")+`, pol.mat_code,
 		       COALESCE(NULLIF(btrim(COALESCE(mn.mat_name, '') || ' ' || COALESCE(ss.spec_description, '')), ''), pol.description, ''),
@@ -133,35 +147,52 @@ func (h *POReportHandler) report(c *fiber.Ctx, pending bool) error {
 		LEFT JOIN cost_subject csub ON csub.id = cj.subject_id
 		WHERE `+strings.Join(where, " AND ")+`
 		ORDER BY s.supplier_name NULLS LAST, po.po_no, pol.line_no`, args...)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-
-	groups := []*poReportGroup{}
-	byID := map[int64]*poReportGroup{}
-	grand := 0.0
-	for rows.Next() {
-		var g poReportGroup
-		var l poReportLine
-		if err := rows.Scan(&g.POID, &g.PONo, &g.PODate, &g.Status, &g.SupplierName, &g.ProjectCode, &g.ProjectName,
-			&l.LineNo, &l.JobCode, &l.CostCode, &l.MatCode, &l.Description, &l.Qty, &l.UnitName, &l.UnitPrice, &l.Amount, &l.Remarks); err != nil {
+		if err != nil {
 			return err
 		}
-		cur, ok := byID[g.POID]
-		if !ok {
-			g.Lines = []poReportLine{}
-			cur = &g
-			byID[g.POID] = cur
-			groups = append(groups, cur)
+		defer rows.Close()
+
+		byID := map[int64]*poReportGroup{}
+		for rows.Next() {
+			var g poReportGroup
+			var l poReportLine
+			g.DocType = "PO"
+			if err := rows.Scan(&g.POID, &g.PONo, &g.PODate, &g.Status, &g.SupplierName, &g.ProjectCode, &g.ProjectName, &g.DeliveryPlace,
+				&l.LineNo, &l.JobCode, &l.CostCode, &l.MatCode, &l.Description, &l.Qty, &l.UnitName, &l.UnitPrice, &l.Amount, &l.Remarks); err != nil {
+				return err
+			}
+			cur, ok := byID[g.POID]
+			if !ok {
+				g.Lines = []poReportLine{}
+				cur = &g
+				byID[g.POID] = cur
+				groups = append(groups, cur)
+			}
+			cur.Lines = append(cur.Lines, l)
+			cur.Subtotal += l.Amount
+			grand += l.Amount
 		}
-		cur.Lines = append(cur.Lines, l)
-		cur.Subtotal += l.Amount
-		grand += l.Amount
+		if err := rows.Err(); err != nil {
+			return err
+		}
 	}
-	if err := rows.Err(); err != nil {
-		return err
+	if wantWO {
+		woGroups, err := h.woGroups(c, allProjects)
+		if err != nil {
+			return err
+		}
+		for _, g := range woGroups {
+			groups = append(groups, g)
+			grand += g.Subtotal
+		}
 	}
+	sort.SliceStable(groups, func(i, j int) bool {
+		a, b := derefStr(groups[i].SupplierName), derefStr(groups[j].SupplierName)
+		if a != b {
+			return a < b
+		}
+		return groups[i].PONo < groups[j].PONo
+	})
 	for _, g := range groups {
 		g.Subtotal = woRound2(g.Subtotal)
 	}

@@ -1558,6 +1558,22 @@ func (h *PRHandler) Update(c *fiber.Ctx) error {
 		}
 	}
 
+	// Attachments the user removed during this edit: the payload is the full list the client now holds, so any saved
+	// row whose file_path is not in it was deleted on screen and must go here too (otherwise it reappears on the next
+	// load). Only when the client sent the `attachments` key at all (nil = old client, leave the files alone; an empty
+	// list = every file removed). Rows only — the files stay on disk, like PO/WO deletes of linked copies.
+	if req.Attachments != nil {
+		keep := make([]string, 0, len(req.Attachments))
+		for _, att := range req.Attachments {
+			keep = append(keep, att.FilePath)
+		}
+		if _, err := tx.Exec(ctx,
+			`DELETE FROM pr_attachment WHERE pr_id=$1 AND NOT (file_path = ANY($2::text[]))`, prID, keep,
+		); err != nil {
+			return fiber.NewError(fiber.StatusInternalServerError, "failed to remove attachments: "+err.Error())
+		}
+	}
+
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO erp_audit_log (table_name, record_id, action, changed_by, new_data)
 		VALUES ('purchase_request',$1,'UPDATE',$2,$3)`,
@@ -1808,16 +1824,17 @@ func (h *PRHandler) LinesWithPOStatus(c *fiber.Ctx) error {
     LEFT JOIN LATERAL (
         SELECT
 		
-            (ARRAY_AGG(hist.unit_price ORDER BY hist.po_date DESC))[1] AS last_price,
-            (ARRAY_AGG(hist.po_date    ORDER BY hist.po_date DESC))[1] AS last_price_date,
+            (ARRAY_AGG(hist.unit_price ORDER BY hist.po_date DESC, hist.po_id DESC))[1] AS last_price,
+            (ARRAY_AGG(hist.po_date    ORDER BY hist.po_date DESC, hist.po_id DESC))[1] AS last_price_date,
             JSON_AGG(
                 JSON_BUILD_OBJECT(
                     'price',         hist.unit_price,
                     'date',          hist.po_date,
                     'qty',           hist.qty_ordered,
                     'supplier_name', hist.supplier_name,
-                    'po_no',         hist.po_no
-                ) ORDER BY hist.po_date DESC
+                    'po_no',         hist.po_no,
+                    'po_id',         hist.po_id
+                ) ORDER BY hist.po_date DESC, hist.po_id DESC
             ) AS price_history
         FROM (
             SELECT
@@ -1825,7 +1842,8 @@ func (h *PRHandler) LinesWithPOStatus(c *fiber.Ctx) error {
                 po.po_date,
                 pol.qty_ordered,
                 s.supplier_name,
-                po.po_no
+                po.po_no,
+                po.id AS po_id
             FROM purchase_order_line pol
             JOIN purchase_order po ON po.id = pol.po_id AND po.deleted_at IS NULL
             LEFT JOIN supplier s   ON s.id = po.supplier_id
@@ -1833,7 +1851,7 @@ func (h *PRHandler) LinesWithPOStatus(c *fiber.Ctx) error {
               AND pol.status != 'CANCELLED'
               AND po.status   IN ('APPROVED','SENT','PARTIALLY_RECEIVED','RECEIVED')
               AND pol.unit_price > 0
-            ORDER BY po.po_date DESC
+            ORDER BY po.po_date DESC, po.id DESC
             LIMIT 10
         ) hist
     ) ph ON TRUE

@@ -940,6 +940,7 @@ type PriceHistoryItem struct {
 	Qty          float64 `json:"qty"`
 	SupplierName string  `json:"supplier_name"`
 	PONo         string  `json:"po_no"`
+	POID         int64   `json:"po_id"`        // lets the UI link to the PO
 	SourcePRNo   *string `json:"source_pr_no"` // nullable: PO not linked to a PR
 	ProjectCode  *string `json:"project_code"` // nullable
 	ProjectName  *string `json:"project_name"` // nullable
@@ -1091,6 +1092,13 @@ type PurchaseOrder struct {
 	UseVAT           *bool     `json:"use_vat,omitempty"`
 	UseWHT           *bool     `json:"use_wht,omitempty"`
 	WHTAmount        *float64  `json:"wht_amount,omitempty"`
+	// Special Discount (end-of-bill, step 2) — see migration 066.
+	SpecialDiscountType   string  `json:"special_discount_type"`
+	SpecialDiscountValue  float64 `json:"special_discount_value"`
+	SpecialDiscountAvg    bool    `json:"special_discount_avg"`
+	SpecialDiscountAmount float64 `json:"special_discount_amount"`
+	StepDiscountAmount    float64 `json:"step_discount_amount"` // sum of the lines' ส่วนลด 2
+	VATAmountManual       *float64 `json:"vat_amount_manual"`    // null = VAT calculated (migration 073)
 	Status           string    `json:"status" db:"status"`
 	StatusReceive    string    `json:"status_receive" db:"status_receive"`
 	OrderType        string    `json:"order_type" db:"order_type"`
@@ -1127,6 +1135,8 @@ type PurchaseOrder struct {
 type UserSignatureInfo struct {
 	UserID           int64      `json:"user_id"`
 	FullName         string     `json:"full_name"`
+	// Username: what the prints show in the signature box (approval by user ID, no signature images — 2026-11-26).
+	Username         string     `json:"username"`
 	ApprovedAt       *time.Time `json:"approved_at,omitempty"`
 	SignatureDataURL string     `json:"signature_data_url"`
 }
@@ -1154,6 +1164,11 @@ type POLine struct {
 	LineNet      float64  `json:"line_net" db:"line_net"`
 	WhtRate      *float64 `json:"wht_rate,omitempty" db:"wht_rate"`
 	Amount       float64  `json:"amount" db:"amount"`
+	// SpecialDiscAlloc: this line's equal share of the PO's Special Discount (inside line_discount when averaged).
+	SpecialDiscAlloc float64 `json:"special_disc_alloc"`
+	Discount2        float64 `json:"discount2"`     // ส่วนลด 2 (%)
+	Discount3        float64 `json:"discount3"`     // ส่วนลดที่ 3 (%)
+	StepDiscAmt      float64 `json:"step_disc_amt"` // ส่วนลด 2 in baht
 	Description  *string  `json:"description,omitempty" db:"description"`
 	Remarks      *string  `json:"remarks,omitempty" db:"remarks"`
 	Status       string   `json:"status" db:"status"`
@@ -1210,6 +1225,13 @@ type CreatePORequest struct {
 	DiscountType *string        `json:"discount_type,omitempty" validate:"omitempty,oneof=pct amt"`
 	UseVAT       *bool          `json:"use_vat,omitempty"`
 	UseWHT       *bool          `json:"use_wht,omitempty"`
+	// Special Discount (end-of-bill, step 2): pct of / baht off the total after line discounts; avg = spread
+	// equally into every line's discount. Omitted = none.
+	SpecialDiscountType  *string  `json:"special_discount_type,omitempty" validate:"omitempty,oneof=pct amt"`
+	SpecialDiscountValue *float64 `json:"special_discount_value,omitempty"`
+	SpecialDiscountAvg   *bool    `json:"special_discount_avg,omitempty"`
+	// VATAmountManual: VAT typed by hand (null = calculated 7%). Only used when use_vat is true.
+	VATAmountManual *float64 `json:"vat_amount_manual"`
 	Lines        []CreatePOLine `json:"lines" validate:"required,min=1,dive"`
 }
 
@@ -1223,6 +1245,8 @@ type CreatePOLine struct {
 	UnitPrice      float64  `json:"unit_price" validate:"required,gte=0"`
 	DiscType       string   `json:"disc_type" validate:"omitempty,oneof=pct amt"`
 	Discount       float64  `json:"discount,omitempty"`
+	Discount2      float64  `json:"discount2,omitempty"` // ส่วนลด 2 (%), from what is left after Discount
+	Discount3      float64  `json:"discount3,omitempty"` // ส่วนลดที่ 3 (%), from what is left after Discount2
 	WhtRate        *float64 `json:"wht_rate,omitempty"`
 	Description    *string  `json:"description,omitempty"`
 	Remarks        *string  `json:"remarks,omitempty"`
@@ -1252,6 +1276,8 @@ type EditApprovedPOLine struct {
 	UnitPrice      float64  `json:"unit_price" validate:"required,gte=0"`
 	DiscType       string   `json:"disc_type" validate:"omitempty,oneof=pct amt"`
 	Discount       float64  `json:"discount,omitempty"`
+	Discount2      float64  `json:"discount2,omitempty"` // ส่วนลด 2 (%), from what is left after Discount
+	Discount3      float64  `json:"discount3,omitempty"` // ส่วนลดที่ 3 (%), from what is left after Discount2
 	WhtRate        *float64 `json:"wht_rate,omitempty"`
 	Description    *string  `json:"description,omitempty"`
 	Remarks        *string  `json:"remarks,omitempty"`
@@ -1279,6 +1305,13 @@ type EditApprovedPORequest struct {
 	DiscountType  *string              `json:"discount_type,omitempty" validate:"omitempty,oneof=pct amt"`
 	UseVAT        *bool                `json:"use_vat,omitempty"`
 	UseWHT        *bool                `json:"use_wht,omitempty"`
+	// Special Discount (end-of-bill, step 2): pct of / baht off the total after line discounts; avg = spread
+	// equally into every line's discount. Omitted = none.
+	SpecialDiscountType  *string  `json:"special_discount_type,omitempty" validate:"omitempty,oneof=pct amt"`
+	SpecialDiscountValue *float64 `json:"special_discount_value,omitempty"`
+	SpecialDiscountAvg   *bool    `json:"special_discount_avg,omitempty"`
+	// VATAmountManual: VAT typed by hand (null = calculated 7%). Only used when use_vat is true.
+	VATAmountManual *float64 `json:"vat_amount_manual"`
 	// ApproverID is optional: omitted (or equal to the current approver) keeps the original approver; a different
 	// one must come from the eligible pool and takes over the re-approval.
 	ApproverID *int64               `json:"approver_id,omitempty"`
@@ -1501,8 +1534,11 @@ type Memo struct {
 	RequestedByName string           `json:"requested_by_name,omitempty"`
 	RequestedByUsername string       `json:"requested_by_username,omitempty"` // printed under the requester signature
 	ApproverName    *string          `json:"approver_name,omitempty"`
+	EditedByUsername *string         `json:"edited_by_username,omitempty"` // NULL = never edited
+	ApproverUsername *string         `json:"approver_username,omitempty"` // list page shows user IDs, not names
 	ProjectName     *string          `json:"project_name,omitempty"`
 	ApprovedAt      *time.Time       `json:"approved_at,omitempty"`
+	IsFlagged       bool             `json:"is_flagged"` // red "important" flag on the status page, shared by all users
 	// Line-usage counts — only populated by GET /memo when exclude_used_by_pr=true or include_used=true.
 	TotalLines     *int             `json:"total_lines,omitempty"`
 	TakenLines     *int             `json:"taken_lines,omitempty"`
@@ -2059,9 +2095,13 @@ type PettyCashRequisition struct {
 	WhtTotal           *float64 `json:"wht_total,omitempty"`
 	Amount             *float64 `json:"amount,omitempty"`
 	NetValue           *float64 `json:"net_value,omitempty"`
+	// List only: payment_log total (doc_type 'PC') and UNPAID | PARTIAL | PAID against net_value.
+	PaidAmount    *float64 `json:"paid_amount,omitempty"`
+	PaymentStatus *string  `json:"payment_status,omitempty"`
 	RequestedByName *string         `json:"requested_by_name,omitempty"`
 	RequestedByUsername *string     `json:"requested_by_username,omitempty"` // printed under the requester signature
 	ApproverName    *string         `json:"approver_name,omitempty"`
+	ApproverUsername *string        `json:"approver_username,omitempty"` // GET /petty-cash/:id only — printed in the approver box
 	ApprovedAt      *time.Time      `json:"approved_at,omitempty"` // latest APPROVE in approval_log (GET /petty-cash/:id only)
 	Lines           []PettyCashLine `json:"lines,omitempty"`
 	Attachments     []PettyCashAttachment `json:"attachments"`
@@ -2314,6 +2354,8 @@ type PettyCashListFilter struct {
 	OrderType   string `query:"order_type"`
 	DateFrom    string `query:"date_from"`
 	DateTo      string `query:"date_to"`
-	Page        int    `query:"page"`
-	PageSize    int    `query:"page_size"`
+	// PaymentStatus: PAID = fully paid; UNPAID = not fully paid yet (UNPAID or PARTIAL). Empty = all.
+	PaymentStatus string `query:"payment_status"`
+	Page          int    `query:"page"`
+	PageSize      int    `query:"page_size"`
 }

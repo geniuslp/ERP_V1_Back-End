@@ -17,12 +17,14 @@ import (
 // monthlyCounterTables is the whitelist of counter tables nextMonthlyNumber may touch; the table
 // name is interpolated into SQL, so it must never come from caller input.
 var monthlyCounterTables = map[string]bool{
-	"pr_number_counter":   true,
-	"po_number_counter":   true,
-	"memo_number_counter": true,
-	"pc_number_counter":   true,
-	"wo_number_counter":   true, // work order (WO-YYYYMM-NNNN)
-	"ret_number_counter":  true, // PO return (RT-YYYYMM-NNNN): its own series, separate from por_number_counter
+	"pr_number_counter":             true,
+	"po_number_counter":             true,
+	"memo_number_counter":           true,
+	"pc_number_counter":             true,
+	"wo_number_counter":             true, // work order (WOYYYYMM-NNNN)
+	"ret_number_counter":            true, // PO return (RTYYYYMM-NNNN): its own series, separate from por_number_counter
+	"erp_issue_number_counter":      true, // ERP issue ticket (ISSYYYYMM-NNNN)
+	"repair_request_number_counter": true, // ใบแจ้งซ่อม (RPYYYYMM-NNNN)
 }
 
 var (
@@ -58,19 +60,31 @@ func nextMonthlyNumber(ctx context.Context, tx pgx.Tx, counterTable string, now 
 	return seq, err
 }
 
-// Existing formats, unchanged: PRYYYYMM-NNNN, PO-YYYYMM-NNNN, MEM-YYMM-NNNN.
-func formatPRNo(now time.Time, seq int64) string   { return fmt.Sprintf("PR%s-%04d", now.Format("200601"), seq) }
-func formatPONo(now time.Time, seq int64) string   { return fmt.Sprintf("PO-%s-%04d", now.Format("200601"), seq) }
-func formatMemoNo(now time.Time, seq int64) string { return fmt.Sprintf("MEM-%s-%04d", now.Format("0601"), seq) }
+// Formats (no hyphen after the prefix, migration 065 renamed the old rows): PRYYYYMM-NNNN, POYYYYMM-NNNN, MEMYYMM-NNNN.
+func formatPRNo(now time.Time, seq int64) string {
+	return fmt.Sprintf("PR%s-%04d", now.Format("200601"), seq)
+}
+func formatPONo(now time.Time, seq int64) string {
+	return fmt.Sprintf("PO%s-%04d", now.Format("200601"), seq)
+}
+func formatMemoNo(now time.Time, seq int64) string {
+	return fmt.Sprintf("MEM%s-%04d", now.Format("0601"), seq)
+}
 
-// Work order: WO-YYYYMM-NNNN. Pre-existing rows (WO-YYYY-NNNNNN) are left untouched.
-func formatWONo(now time.Time, seq int64) string { return fmt.Sprintf("WO-%s-%04d", now.Format("200601"), seq) }
+// Work order: WOYYYYMM-NNNN. Pre-existing rows (WO-YYYY-NNNNNN) are left untouched.
+func formatWONo(now time.Time, seq int64) string {
+	return fmt.Sprintf("WO%s-%04d", now.Format("200601"), seq)
+}
 
 // Petty cash: PC-YYYYMM-NNNN. Pre-existing rows (PC-YYYY-NNNNNN) are left untouched.
-func formatPCNo(now time.Time, seq int64) string { return fmt.Sprintf("PC-%s-%04d", now.Format("200601"), seq) }
+func formatPCNo(now time.Time, seq int64) string {
+	return fmt.Sprintf("PC-%s-%04d", now.Format("200601"), seq)
+}
 
-// PO return: RT-YYYYMM-NNNN, from its own monthly ret_number_counter (not por_number_counter).
-func formatRTNo(now time.Time, seq int64) string { return fmt.Sprintf("RT-%s-%04d", now.Format("200601"), seq) }
+// PO return: RTYYYYMM-NNNN, from its own monthly ret_number_counter (not por_number_counter).
+func formatRTNo(now time.Time, seq int64) string {
+	return fmt.Sprintf("RT%s-%04d", now.Format("200601"), seq)
+}
 
 // icDocPrefixes is the whitelist for nextICDocNo: IC = PO receive, IS = project ISSUE, TF = project
 // TRANSFER. Each prefix has its OWN monthly sequence in doc_number_counter (PK prefix, year_month), so
@@ -80,7 +94,7 @@ func formatRTNo(now time.Time, seq int64) string { return fmt.Sprintf("RT-%s-%04
 var icDocPrefixes = map[string]bool{"IC": true, "IS": true, "TF": true}
 
 // nextICDocNo allocates the next number from doc_number_counter (this prefix only) for the Bangkok month and returns
-// "{PREFIX}-YYYYMM-NNNN". Must run on the document's own create transaction, right before the
+// "{PREFIX}YYYYMM-NNNN" (IC / IS / TF). Must run on the document's own create transaction, right before the
 // header INSERT and after validation, so a failed save gives the number back.
 func nextICDocNo(ctx context.Context, tx pgx.Tx, prefix string) (string, error) {
 	if !icDocPrefixes[prefix] {
@@ -96,5 +110,5 @@ func nextICDocNo(ctx context.Context, tx pgx.Tx, prefix string) (string, error) 
 	).Scan(&seq); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("%s-%s-%04d", prefix, ym, seq), nil
+	return fmt.Sprintf("%s%s-%04d", prefix, ym, seq), nil
 }
