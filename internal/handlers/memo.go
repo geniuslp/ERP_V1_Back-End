@@ -403,12 +403,32 @@ func (h *MemoHandler) List(c *fiber.Ctx) error {
 
 	totalPages := int((total + int64(f.PageSize) - 1) / int64(f.PageSize))
 	return c.JSON(fiber.Map{
-		"success": true,
+		"success":  true,
+		"can_flag": canFlagMemo(c, h.db), // red flag column is shown only to Supply Chain + ADMIN_CENTER
 		"data": models.PaginatedResponse{
 			Data: items, Total: total, Page: f.Page,
 			PageSize: f.PageSize, TotalPages: totalPages,
 		},
 	})
+}
+
+// canFlagMemo: the red flag on Memo is for the Supply Chain department (own department or a role of it) and
+// ADMIN_CENTER only. Unknown caller / lookup failure = no.
+func canFlagMemo(c *fiber.Ctx, db *pgxpool.Pool) bool {
+	uid := searchUserID(c)
+	if uid == 0 {
+		return false
+	}
+	var ok bool
+	if err := db.QueryRow(context.Background(), `SELECT EXISTS (
+		SELECT 1 FROM users u WHERE u.id = $1 AND u.dept_code = 'SC'
+		UNION ALL
+		SELECT 1 FROM user_roles ur JOIN roles r ON r.id = ur.role_id
+		 WHERE ur.user_id = $1 AND (r.dept_code = 'SC' OR r.role_code = 'ADMIN_CENTER'))`, uid).Scan(&ok); err != nil {
+		log.Printf("memo flag access: %v", err)
+		return false
+	}
+	return ok
 }
 
 // GetByID godoc
@@ -1126,6 +1146,9 @@ func (h *MemoHandler) SetFlag(c *fiber.Ctx) error {
 	id, err := c.ParamsInt("id")
 	if err != nil {
 		return fiber.NewError(fiber.StatusBadRequest, "invalid id")
+	}
+	if !canFlagMemo(c, h.db) {
+		return fiber.NewError(fiber.StatusForbidden, "เฉพาะ Supply Chain และผู้ดูแลระบบเท่านั้นที่ติดธงแดงได้")
 	}
 	var req struct {
 		IsFlagged bool `json:"is_flagged"`
