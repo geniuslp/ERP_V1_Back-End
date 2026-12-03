@@ -232,7 +232,7 @@ func (h *ICHandler) ListProjectPOs(c *fiber.Ctx) error {
 	size := min(c.QueryInt("page_size", 20), 100)
 	offset := (page - 1) * size
 
-	where := []string{"po.project_code = $1", "po.status = 'APPROVED'", "po.deleted_at IS NULL", "po.order_type IN ('stock','cost')"}
+	where := []string{"po.project_code = $1", "po.status = 'APPROVED'", "po.deleted_at IS NULL", "po.order_type IN ('stock','cost','asset_office_equipment')"}
 	args := []interface{}{projectCode}
 	idx := 2
 
@@ -350,7 +350,7 @@ func (h *ICHandler) POSearchOptions(c *fiber.Ctx) error {
 	// PR options: for receiving, only PRs fully converted to POs (prFullyOrderedSQL); for=return keeps every
 	// live PR of the project, since goods can be returned against a PR that is not fully ordered.
 	prSQL := `SELECT pr.id, pr.pr_no FROM purchase_request pr
-		WHERE pr.project_code = $1 AND pr.order_type IN ('stock','cost')
+		WHERE pr.project_code = $1 AND pr.order_type IN ('stock','cost','asset_office_equipment')
 		  AND pr.deleted_at IS NULL AND pr.status <> 'CANCELLED'`
 	// Receiving lists only documents that still match the pending/completed toggle: a PO with nothing left
 	// to receive (status_receive RECEIVED) drops out of the pending dropdown, and so does a PR whose linked
@@ -386,7 +386,7 @@ func (h *ICHandler) POSearchOptions(c *fiber.Ctx) error {
 	prRows.Close()
 
 	poRows, err := h.db.Query(ctx,
-		`SELECT id, po_no FROM purchase_order WHERE project_code = $1 AND status = 'APPROVED' AND deleted_at IS NULL AND order_type IN ('stock','cost')`+poRecvCond+` ORDER BY po_no`, projectCode)
+		`SELECT id, po_no FROM purchase_order WHERE project_code = $1 AND status = 'APPROVED' AND deleted_at IS NULL AND order_type IN ('stock','cost','asset_office_equipment')`+poRecvCond+` ORDER BY po_no`, projectCode)
 	if err != nil {
 		return fiber.NewError(fiber.StatusInternalServerError, "failed to list POs: "+err.Error())
 	}
@@ -1313,7 +1313,7 @@ func (h *ICHandler) SubmitReceiveLines(c *fiber.Ctx) error {
 	var projectCode, warehouseCode *string
 	var poStatus string
 	if err := tx.QueryRow(ctx, `
-		SELECT order_type, project_code, warehouse_code, status FROM purchase_order WHERE id = $1 FOR UPDATE`,
+		SELECT CASE WHEN order_type = 'asset_office_equipment' THEN 'stock' ELSE order_type END AS order_type, project_code, warehouse_code, status FROM purchase_order WHERE id = $1 FOR UPDATE`,
 		poID,
 	).Scan(&orderType, &projectCode, &warehouseCode, &poStatus); err != nil {
 		return fiber.NewError(fiber.StatusNotFound, "PO not found")
@@ -1506,7 +1506,7 @@ func (h *ICHandler) GetReceiveDocumentLines(c *fiber.Ctx) error {
 	}
 
 	var orderType string
-	if err := h.db.QueryRow(ctx, `SELECT order_type FROM purchase_order WHERE id = $1`, poID).Scan(&orderType); err != nil {
+	if err := h.db.QueryRow(ctx, `SELECT CASE WHEN order_type = 'asset_office_equipment' THEN 'stock' ELSE order_type END FROM purchase_order WHERE id = $1`, poID).Scan(&orderType); err != nil {
 		return fiber.NewError(fiber.StatusNotFound, "PO not found")
 	}
 	if err := validateReceiveDocumentBelongsToPO(ctx, h.db, docID, poID); err != nil {
@@ -1800,7 +1800,7 @@ func (h *ICHandler) ListReturnPOs(c *fiber.Ctx) error {
 	size := min(c.QueryInt("page_size", 20), 100)
 	offset := (page - 1) * size
 
-	where := []string{"po.project_code = $1", "po.status = 'APPROVED'", "po.deleted_at IS NULL", "po.order_type IN ('stock','cost')", "po.status_receive IN ('PARTIALLY_RECEIVED','RECEIVED')"}
+	where := []string{"po.project_code = $1", "po.status = 'APPROVED'", "po.deleted_at IS NULL", "po.order_type IN ('stock','cost','asset_office_equipment')", "po.status_receive IN ('PARTIALLY_RECEIVED','RECEIVED')"}
 	args := []interface{}{projectCode}
 	idx := 2
 
@@ -2064,7 +2064,7 @@ func (h *ICHandler) SubmitReturnLines(c *fiber.Ctx) error {
 	var projectCode *string
 	var poStatus string
 	if err := tx.QueryRow(ctx, `
-		SELECT order_type, project_code, status FROM purchase_order WHERE id = $1 FOR UPDATE`,
+		SELECT CASE WHEN order_type = 'asset_office_equipment' THEN 'stock' ELSE order_type END AS order_type, project_code, status FROM purchase_order WHERE id = $1 FOR UPDATE`,
 		poID,
 	).Scan(&orderType, &projectCode, &poStatus); err != nil {
 		return fiber.NewError(fiber.StatusNotFound, "ไม่พบใบสั่งซื้อ")

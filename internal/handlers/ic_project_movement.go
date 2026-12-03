@@ -1588,7 +1588,7 @@ func queryProjectCostTransactions(ctx context.Context, db queryRower, projectCod
 
 	// asset/office PO types never belong in IC (po join below is a LEFT JOIN, so MOVEMENT/PR rows
 	// with no po_id are unaffected)
-	where := []string{"(t.po_id IS NULL OR po.order_type IN ('stock','cost'))"}
+	where := []string{"(t.po_id IS NULL OR po.order_type IN ('stock','cost','asset_office_equipment'))"}
 	args := []interface{}{projectCode}
 	i := 2
 

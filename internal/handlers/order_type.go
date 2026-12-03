@@ -11,8 +11,9 @@ import (
 )
 
 // order_type values for purchase_request / purchase_order (varchar(30), DB CHECK allows
-// exactly these five). 'stock' and 'cost' go through the IC receiving flow; the three
-// asset/office types have NO goods-receiving process and must never appear in IC.
+// exactly these five). 'stock', 'cost' and 'asset_office_equipment' go through the IC receiving flow
+// (asset_office_equipment is received/returned exactly like 'stock'); asset_machine and asset_tools
+// have NO goods-receiving process and must never appear in IC.
 const (
 	OrderTypeStock                = "stock"
 	OrderTypeCost                 = "cost"
@@ -91,7 +92,7 @@ func (h *ICHandler) RequireICPO(c *fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
-	if orderType != OrderTypeStock && orderType != OrderTypeCost {
+	if orderType != OrderTypeStock && orderType != OrderTypeCost && orderType != OrderTypeAssetOfficeEquipment {
 		return fiber.NewError(fiber.StatusBadRequest, "PO ประเภทนี้ไม่มีขั้นตอนรับของ จึงไม่อยู่ในระบบ Inventory Control (IC)")
 	}
 	return c.Next()
