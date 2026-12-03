@@ -71,7 +71,7 @@ func (h *MemoReportHandler) ListMemos(c *fiber.Ctx) error {
 	// Same visibility rule as GET /memo: a restricted project-department user only sees their projects (and own memos).
 	args = append(args, claims.UserID)
 	up := fmt.Sprintf("$%d", len(args))
-	where += " AND " + projectScopeSQL(up, "m.project_code", "m.requested_by = "+up)
+	where += " AND " + projectScopeSQL(up, "m.project_code", "")
 
 	from := ` FROM memo m
 		LEFT JOIN project pj ON pj.project_code = m.project_code

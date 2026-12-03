@@ -423,6 +423,10 @@ definitions:
         items:
           $ref: '#/definitions/handlers.woBillLine'
         type: array
+      override_reason:
+        description: 'OverrideReason: required (and only accepted from a Finance Manager)
+          to add / change a bill of a document that is already paid in full.'
+        type: string
       pay_to:
         type: string
       progress_installment_no:
@@ -1285,6 +1289,10 @@ definitions:
       qty:
         type: number
       remarks:
+        type: string
+      stock_mode:
+        description: '"ISSUE" (ตัดเบิก) | "STOCK_IN" (เข้าคลัง, needs mat_code). Empty
+          = "ISSUE" (older clients).'
         type: string
       supplier_address:
         type: string
@@ -15111,6 +15119,34 @@ paths:
       security:
       - BearerAuth: []
       summary: หา id ของบันทึกงานผู้รับเหมาจากหนังสือสั่งจ้าง
+      tags:
+      - WOContractorLog
+  /wo-contractor-log/lock/{kind}/{docId}:
+    get:
+      description: closed = paid in full (a WO holding retention is never closed);
+        can_override = the caller is a Finance Manager (ROLE_M_FINANCE) and may still
+        edit with a reason.
+      parameters:
+      - description: po | wo | pc
+        in: path
+        name: kind
+        required: true
+        type: string
+      - description: document id
+        in: path
+        name: docId
+        required: true
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/fiber.Map'
+      security:
+      - BearerAuth: []
+      summary: 'AP: is the document paid in full (locked)?'
       tags:
       - WOContractorLog
   /wo-contractor-log/summary-pc/{pcId}:

@@ -224,15 +224,22 @@ func (h *POHandler) CostBudgetDetail(c *fiber.Ctx) error {
 			WHERE lg.pc_id IS NOT NULL
 			GROUP BY lg.pc_id
 		), ac_po AS (
-			-- a PO's payment is spread over its lines by each line's share of the PO's value
+			-- a PO's payment is spread over its lines by each line's share of the value RECEIVED so far (qty received x price);
+			-- until anything is received, by each line's share of the ordered value. Best of all: by the goods of the receive
+			-- documents whose invoice sits on a saved bill (poPaidLineWeightSQL).
 			SELECT x.cost_subgroup_id, SUM(x.share)::float8 AS ac
 			FROM (
 				SELECT pol.cost_subgroup_id,
-				       CASE WHEN SUM(pol.qty_ordered * pol.unit_price) OVER (PARTITION BY po.id) > 0
+				       CASE WHEN SUM(COALESCE(pw.w, 0)) OVER (PARTITION BY po.id) > 0
+				            THEN COALESCE(pw.w, 0) * bp.paid / SUM(COALESCE(pw.w, 0)) OVER (PARTITION BY po.id)
+				            WHEN SUM(pol.qty_received * pol.unit_price) OVER (PARTITION BY po.id) > 0
+				            THEN pol.qty_received * pol.unit_price * bp.paid / SUM(pol.qty_received * pol.unit_price) OVER (PARTITION BY po.id)
+				            WHEN SUM(pol.qty_ordered * pol.unit_price) OVER (PARTITION BY po.id) > 0
 				            THEN pol.qty_ordered * pol.unit_price * bp.paid / SUM(pol.qty_ordered * pol.unit_price) OVER (PARTITION BY po.id)
 				            ELSE 0 END AS share
 				FROM purchase_order po
 				JOIN purchase_order_line pol ON pol.po_id = po.id AND pol.status <> 'CANCELLED'
+				LEFT JOIN (`+poPaidLineWeightSQL+`) pw ON pw.po_line_id = pol.id
 				JOIN bp_po bp ON bp.doc_id = po.id
 				WHERE po.project_code = $1 AND po.deleted_at IS NULL
 				  AND po.status NOT IN ('DRAFT','REJECTED','CANCELLED')

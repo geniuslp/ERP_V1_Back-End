@@ -131,6 +131,16 @@ func (h *PettyCashHandler) approvalDecide(c *fiber.Ctx, action string) error {
 	); err != nil {
 		return fiber.NewError(fiber.StatusInternalServerError, "ไม่สามารถบันทึกประวัติการอนุมัติได้")
 	}
+	// เข้าคลัง lines are received into stock in the same transaction: if that fails, nothing is approved.
+	if newStatus == "APPROVED" {
+		if err := postPCStockIn(ctx, tx, id, pcNo, claims.UserID); err != nil {
+			var fe *fiber.Error
+			if errors.As(err, &fe) {
+				return fe
+			}
+			return fiber.NewError(fiber.StatusInternalServerError, "ไม่สามารถรับรายการเข้าคลังได้: "+err.Error())
+		}
+	}
 
 	if err := tx.Commit(ctx); err != nil {
 		return fiber.NewError(fiber.StatusInternalServerError, "ไม่สามารถบันทึกผลการพิจารณาได้")

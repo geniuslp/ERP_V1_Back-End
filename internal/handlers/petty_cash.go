@@ -194,7 +194,14 @@ type pcLine struct {
 	whtPayDate                              *time.Time
 	invoiceNo                               *string    // plain (non-tax) invoice, independent of has_tax_invoice
 	invoiceDate                             *time.Time // plain (non-tax) invoice date
+	stockMode                               string     // pcStockModeIssue | pcStockModeStockIn
 }
+
+// Line stock modes: ตัดเบิก (cost to the budget only) / เข้าคลัง (cost to the budget + received into stock at APPROVED).
+const (
+	pcStockModeIssue   = "ISSUE"
+	pcStockModeStockIn = "STOCK_IN"
+)
 
 type pcTotals struct {
 	total, vat, wht, net float64
@@ -284,6 +291,20 @@ func (h *PettyCashHandler) resolveLines(ctx context.Context, req *models.CreateP
 		}
 		ln.unit = pcNilIfEmpty(unit)
 		ln.remarks = l.Remarks
+
+		// ── ตัดเบิก / เข้าคลัง ── (empty = ตัดเบิก, what every older line is)
+		switch mode := strings.ToUpper(strings.TrimSpace(l.StockMode)); mode {
+		case "", pcStockModeIssue:
+			ln.stockMode = pcStockModeIssue
+		case pcStockModeStockIn:
+			if mat == "" {
+				return nil, tot, bad("รายการที่เลือกเข้าคลังต้องระบุรหัสวัสดุ (MatCode)")
+			}
+			ln.stockMode = pcStockModeStockIn
+		default:
+			return nil, tot, bad("กรุณาเลือกตัดเบิกหรือเข้าคลัง")
+		}
+
 		if l.CostSubgroupID != nil {
 			id := *l.CostSubgroupID
 			if _, ok := costOK[id]; !ok {
@@ -463,15 +484,15 @@ func insertPCLines(ctx context.Context, tx pgx.Tx, pcID int64, lines []pcLine) e
 			   supplier_id, supplier_name, supplier_address, supplier_tax_id,
 			   has_tax_invoice, tax_invoice_no, tax_invoice_date,
 			   has_wht, wht_base_amount, tax_form_code, wht_income_type_id, wht_pay_date,
-				   invoice_no, invoice_date, unit)
+				   invoice_no, invoice_date, unit, stock_mode)
 			VALUES ($1,$2,$3,$4,$5,$6,$28,$7::numeric / $28::numeric,$7,0,'pct',0,$8,$9,$10,$11,$12,
-			        $13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27)`,
+			        $13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$29)`,
 			pcID, i+1, ln.projectCode, ln.matCode, ln.costSubgroupID, ln.description, ln.amount,
 			ln.vat, ln.wht, ln.net, ln.whtRate, ln.remarks,
 			ln.supplierID, ln.supplierName, ln.supplierAddr, ln.supplierTax,
 			ln.hasTaxInvoice, ln.taxInvoiceNo, ln.taxInvoiceDate,
 			ln.hasWht, ln.whtBase, ln.taxForm, ln.whtIncomeTypeID, ln.whtPayDate,
-			ln.invoiceNo, ln.invoiceDate, ln.unit, ln.qty,
+			ln.invoiceNo, ln.invoiceDate, ln.unit, ln.qty, ln.stockMode,
 		); err != nil {
 			if pgErr, ok := err.(*pgconn.PgError); ok && (pgErr.Code == "23503" || pgErr.Code == "23514") {
 				return fiber.NewError(fiber.StatusBadRequest, fmt.Sprintf("รายการที่ %d: ข้อมูลไม่ถูกต้อง กรุณาตรวจสอบอีกครั้ง", i+1))
@@ -521,7 +542,7 @@ func (h *PettyCashHandler) getByID(ctx context.Context, id int64) (*models.Petty
 		       pcl.has_tax_invoice, pcl.tax_invoice_no, to_char(pcl.tax_invoice_date, 'YYYY-MM-DD'),
 		       pcl.has_wht, pcl.wht_base_amount, pcl.tax_form_code, pcl.wht_income_type_id,
 		       to_char(pcl.wht_pay_date, 'YYYY-MM-DD'),
-		       pcl.invoice_no, to_char(pcl.invoice_date, 'YYYY-MM-DD'),
+		       pcl.invoice_no, to_char(pcl.invoice_date, 'YYYY-MM-DD'), pcl.stock_mode,
 		       mn.mat_name AS mat_name_th,
 		       CASE WHEN pcl.cost_subgroup_id IS NULL THEN NULL
 		            ELSE ` + costCodeSQL("csub","cj","cg","csg") + ` END AS cost_code,
@@ -560,7 +581,7 @@ func (h *PettyCashHandler) getByID(ctx context.Context, id int64) (*models.Petty
 			&l.SupplierID, &l.SupplierName, &l.SupplierAddress, &l.SupplierTaxID,
 			&l.HasTaxInvoice, &l.TaxInvoiceNo, &l.TaxInvoiceDate,
 			&l.HasWht, &l.WhtBaseAmount, &l.TaxFormCode, &l.WhtIncomeTypeID, &l.WhtPayDate,
-			&l.InvoiceNo, &l.InvoiceDate,
+			&l.InvoiceNo, &l.InvoiceDate, &l.StockMode,
 			&l.MatNameTH, &l.CostCode, &l.CostSubgroupName, &l.WhtIncomeLabel,
 			&l.ProjectName, &l.ItemName, &l.Unit, &l.StockOnHand,
 		); err != nil {
@@ -920,6 +941,15 @@ func (h *PettyCashHandler) Create(c *fiber.Ctx) error {
 		if err := requireSubmittable(ctx, h.db, req.Remarks, submitLines); err != nil {
 			return err
 		}
+		var stockIn []pcStockInLine
+		for i, l := range lines {
+			if l.stockMode == pcStockModeStockIn {
+				stockIn = append(stockIn, pcStockInLine{lineNo: i + 1, matCode: *l.matCode, costSubgroupID: l.costSubgroupID})
+			}
+		}
+		if err := requirePCStockInReady(ctx, h.db, req.ProjectCode, req.OrderType, stockIn); err != nil {
+			return err
+		}
 	}
 
 	claims := middleware.GetClaims(c)
@@ -1264,6 +1294,13 @@ func (h *PettyCashHandler) Submit(c *fiber.Ctx) error {
 		return err
 	}
 	if err := requireSubmittable(ctx, h.db, remarkText, submitLines); err != nil {
+		return err
+	}
+	stockProject, stockOrderType, stockIn, err := loadPCStockInLines(ctx, h.db, int64(id))
+	if err != nil {
+		return err
+	}
+	if err := requirePCStockInReady(ctx, h.db, stockProject, stockOrderType, stockIn); err != nil {
 		return err
 	}
 

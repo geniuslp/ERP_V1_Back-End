@@ -1697,11 +1697,9 @@ func icReceiveToStock(ctx context.Context, tx pgx.Tx, matCode string, lineNo int
 	return nil
 }
 
-// icReceiveToProjectCost posts a PO-line receive into ic_project_cost_item/ic_project_cost_item_transaction,
-// auto-creating the cost item row if one doesn't yet exist for (project_code, mat_code, cost_subgroup_id).
-// receiveDocumentID is stamped on the new transaction row so it can be attributed back to the
-// specific receive document it was submitted under (a PO can have many).
-func icReceiveToProjectCost(ctx context.Context, tx pgx.Tx, projectCode, matCode string, costSubgroupID int64, receiveQty, unitPrice float64, poID, poLineID, userID, receiveDocumentID int64) error {
+// icEnsureReceiptPool returns the (locked) ic_project_receipt_pool row of (project, material, cost code), creating it
+// empty (qty 0, name / unit from the material master) when the project has never received that item.
+func icEnsureReceiptPool(ctx context.Context, tx pgx.Tx, projectCode, matCode string, costSubgroupID int64) (int64, error) {
 	var poolID int64
 	err := tx.QueryRow(ctx, `
 		SELECT id FROM ic_project_receipt_pool
@@ -1721,7 +1719,7 @@ func icReceiveToProjectCost(ctx context.Context, tx pgx.Tx, projectCode, matCode
 			LEFT JOIN unit u       ON mc.unit_id = u.id
 			WHERE mc.mat_code = $1`, matCode,
 		).Scan(&itemName, &unitName); err != nil {
-			return fmt.Errorf("mat_code %s: not found in material_code — cannot auto-create ic_project_receipt_pool", matCode)
+			return 0, fmt.Errorf("mat_code %s: not found in material_code — cannot auto-create ic_project_receipt_pool", matCode)
 		}
 		if itemName == "" {
 			itemName = matCode
@@ -1732,8 +1730,21 @@ func icReceiveToProjectCost(ctx context.Context, tx pgx.Tx, projectCode, matCode
 			RETURNING id`,
 			projectCode, matCode, costSubgroupID, itemName, unitName,
 		).Scan(&poolID); err != nil {
-			return fmt.Errorf("mat_code %s: failed to auto-create ic_project_receipt_pool: %w", matCode, err)
+			return 0, fmt.Errorf("mat_code %s: failed to auto-create ic_project_receipt_pool: %w", matCode, err)
 		}
+	}
+
+	return poolID, nil
+}
+
+// icReceiveToProjectCost posts a PO-line receive into ic_project_cost_item/ic_project_cost_item_transaction,
+// auto-creating the cost item row if one doesn't yet exist for (project_code, mat_code, cost_subgroup_id).
+// receiveDocumentID is stamped on the new transaction row so it can be attributed back to the
+// specific receive document it was submitted under (a PO can have many).
+func icReceiveToProjectCost(ctx context.Context, tx pgx.Tx, projectCode, matCode string, costSubgroupID int64, receiveQty, unitPrice float64, poID, poLineID, userID, receiveDocumentID int64) error {
+	poolID, err := icEnsureReceiptPool(ctx, tx, projectCode, matCode, costSubgroupID)
+	if err != nil {
+		return err
 	}
 
 	if _, err := tx.Exec(ctx, `

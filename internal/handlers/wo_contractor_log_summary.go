@@ -92,7 +92,7 @@ func (h *WOContractorLogHandler) SummaryByWO(c *fiber.Ctx) error {
 	// Credit term of the bill form: live-read from the WO's supplier.payment_terms (free text like "30 วัน") — first integer in it.
 	var creditTermDays *int
 	if err := h.db.QueryRow(ctx, `
-		SELECT NULLIF(substring(s.payment_terms from '[0-9]+'), '')::int
+		SELECT COALESCE(NULLIF(substring(s.payment_terms from '[0-9]+'), '')::int, CASE WHEN s.payment_terms ILIKE '%เงินสด%' OR s.payment_terms ILIKE '%cash%' THEN 0 END)
 		FROM work_order wo LEFT JOIN supplier s ON s.id = wo.supplier_id
 		WHERE wo.id = $1`, woID).Scan(&creditTermDays); err != nil {
 		return err
@@ -164,11 +164,13 @@ func (h *WOContractorLogHandler) SummaryByPO(c *fiber.Ctx) error {
 
 	var contract float64
 	var creditTermDays *int
+	// contract = the value RECEIVED so far (money amount, no VAT / WHT; the whole PO value once fully received), so the
+	// remaining to pay grows as more goods arrive (poPayableValueSQL).
 	err = h.db.QueryRow(ctx, `
-		SELECT (COALESCE(po.total_amount,0) - COALESCE(po.discount_amount,0))::float8,
-		       NULLIF(substring(s.payment_terms from '[0-9]+'), '')::int
-		FROM purchase_order po LEFT JOIN supplier s ON s.id = po.supplier_id
-		WHERE po.id = $1`, poID).Scan(&contract, &creditTermDays)
+		SELECT (`+poPayableValueSQL+`)::float8,
+		       COALESCE(NULLIF(substring(s.payment_terms from '[0-9]+'), '')::int, CASE WHEN s.payment_terms ILIKE '%เงินสด%' OR s.payment_terms ILIKE '%cash%' THEN 0 END)
+		FROM purchase_order d LEFT JOIN supplier s ON s.id = d.supplier_id
+		WHERE d.id = $1`, poID).Scan(&contract, &creditTermDays)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return fiber.NewError(fiber.StatusNotFound, "record not found")
 	}
@@ -196,6 +198,54 @@ func (h *WOContractorLogHandler) SummaryByPO(c *fiber.Ctx) error {
 		return err
 	}
 
+	// Documents received in IC (PO Receive) that no saved bill carries yet: the tax invoice no. / date, or - when the
+	// document has no tax invoice - its temporary delivery note no. / date. The bill form pulls them in as invoice rows.
+	recvDocs := []fiber.Map{}
+	rdRows, err := h.db.Query(ctx, `
+		SELECT COALESCE(NULLIF(d.tax_invoice_no, ''), d.temp_delivery_no),
+		       TO_CHAR(CASE WHEN COALESCE(d.tax_invoice_no, '') <> '' THEN d.tax_invoice_date ELSE d.temp_delivery_date END, 'YYYY-MM-DD'),
+		       COALESCE(d.tax_invoice_no, '') = '',
+		       v.amount
+		FROM ic_po_receive_document d
+		LEFT JOIN (
+		    -- value of what each receive document brought in: qty x the PO line's unit value before VAT / WHT (line discounts applied)
+		    SELECT receive_document_id, ROUND(SUM(val), 2)::float8 AS amount FROM (
+		        SELECT t.receive_document_id, t.qty * (pol.line_net - pol.line_vat + pol.line_wht) / NULLIF(pol.qty_ordered, 0) AS val
+		        FROM ic_project_receipt_pool_transaction t
+		        JOIN purchase_order_line pol ON pol.id = t.po_line_id
+		        WHERE t.po_id = $1 AND t.txn_type = 'RECEIVE' AND t.qty > 0
+		        UNION ALL
+		        SELECT st.receive_document_id, st.qty * (pol.line_net - pol.line_vat + pol.line_wht) / NULLIF(pol.qty_ordered, 0)
+		        FROM stock_transaction st
+		        JOIN stock_item si ON si.id = st.item_id
+		        JOIN purchase_order_line pol ON pol.po_id = st.ref_doc_id AND pol.mat_code = si.mat_code
+		        WHERE st.ref_doc_type = 'PO' AND st.ref_doc_id = $1 AND st.txn_type = 'IN'
+		    ) x WHERE receive_document_id IS NOT NULL GROUP BY receive_document_id
+		) v ON v.receive_document_id = d.id
+		WHERE d.po_id = $1 AND d.receive_no IS NOT NULL
+		  AND COALESCE(NULLIF(d.tax_invoice_no, ''), NULLIF(d.temp_delivery_no, '')) IS NOT NULL
+		  AND NOT EXISTS (
+		      SELECT 1 FROM wo_contractor_log_bill_invoice i
+		      JOIN wo_contractor_log_bill b ON b.id = i.bill_id
+		      JOIN wo_contractor_log lg ON lg.id = b.log_id
+		      WHERE lg.po_id = $1 AND i.invoice_no = COALESCE(NULLIF(d.tax_invoice_no, ''), d.temp_delivery_no))
+		ORDER BY d.id`, poID)
+	if err != nil {
+		return err
+	}
+	defer rdRows.Close()
+	for rdRows.Next() {
+		var no string
+		var dt *string
+		var isTemp bool
+		var amt *float64
+		if err := rdRows.Scan(&no, &dt, &isTemp, &amt); err != nil {
+			return err
+		}
+		recvDocs = append(recvDocs, fiber.Map{"invoice_no": no, "invoice_date": dt, "is_temp_delivery": isTemp, "amount": amt})
+	}
+	rdRows.Close()
+
 	retPct := 0.0
 	if contract > 0 {
 		retPct = woRound2(retAmt) / contract * 100
@@ -207,14 +257,15 @@ func (h *WOContractorLogHandler) SummaryByPO(c *fiber.Ctx) error {
 	return c.JSON(fiber.Map{
 		"success": true,
 		"data": fiber.Map{
-			"bills_paid_total": woRound2(billsPaid),
-			"contract_total":   woRound2(contract),
-			"payment_base":     woRound2(contract),
-			"credit_term_days": creditTermDays,
-			"bill_count":       billCount,
-			"contract":         woLogSummaryRow{Percent: woRound2(progPct), Amount: woRound2(progAmt), Accumulate: woRound2(progAmt), Balance: contractBalance},
-			"advance":          woLogSummaryRow{Accumulate: woRound2(deductAmt), Balance: woRound2(-deductAmt)},
-			"retention":        woLogSummaryRow{Percent: woRound2(retPct), Amount: woRound2(retAmt), Accumulate: woRound2(retAmt)},
+			"receive_documents": recvDocs,
+			"bills_paid_total":  woRound2(billsPaid),
+			"contract_total":    woRound2(contract),
+			"payment_base":      woRound2(contract),
+			"credit_term_days":  creditTermDays,
+			"bill_count":        billCount,
+			"contract":          woLogSummaryRow{Percent: woRound2(progPct), Amount: woRound2(progAmt), Accumulate: woRound2(progAmt), Balance: contractBalance},
+			"advance":           woLogSummaryRow{Accumulate: woRound2(deductAmt), Balance: woRound2(-deductAmt)},
+			"retention":         woLogSummaryRow{Percent: woRound2(retPct), Amount: woRound2(retAmt), Accumulate: woRound2(retAmt)},
 		},
 	})
 }

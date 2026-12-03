@@ -515,6 +515,7 @@ func Register(app *fiber.App, db *pgxpool.Pool, cfg *config.Config) {
 	woContractorLog.Get("/summary-po/:poId", woContractorLogH.SummaryByPO)
 	woContractorLog.Get("/by-pc/:pcId", woContractorLogH.FindByPC)
 	woContractorLog.Get("/summary-pc/:pcId", woContractorLogH.SummaryByPC)
+	woContractorLog.Get("/lock/:kind/:docId", woContractorLogH.GetLock)
 	woContractorLog.Get("/bills/:billId", woContractorLogH.GetBill)
 	woContractorLog.Put("/bills/:billId", woContractorLogH.UpdateBill)
 	woContractorLog.Get("/:id/bills", woContractorLogH.ListBills)

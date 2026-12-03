@@ -135,9 +135,15 @@ func (h *POHandler) CostBudgetPOLines(c *fiber.Ctx) error {
 			       (pol.qty_ordered * pol.unit_price)::float8 AS amount,
 			       po.created_at AS created_at, po.updated_at AS updated_at,
 			       COALESCE(NULLIF(TRIM(uu.full_name), ''), uu.username) AS updated_by_name,
-			       (pol.qty_ordered * pol.unit_price * COALESCE((SELECT SUM(bl.amount * `+billSignSQL+`) FROM wo_contractor_log lg JOIN wo_contractor_log_bill b ON b.log_id = lg.id AND b.status = 'SAVED' JOIN wo_contractor_log_bill_line bl ON bl.bill_id = b.id AND bl.line_code IN ('ADV', 'PROGRESS', 'ADV_DEDUCT', 'RETENTION') WHERE lg.po_id = po.id), 0) / NULLIF((SELECT SUM(l2.qty_ordered * l2.unit_price) FROM purchase_order_line l2 WHERE l2.po_id = po.id AND l2.status <> 'CANCELLED'), 0))::float8 AS expense
+			       (CASE WHEN COALESCE(pt.tw, 0) > 0
+			            THEN COALESCE(pw.w, 0) * COALESCE((SELECT SUM(bl.amount * `+billSignSQL+`) FROM wo_contractor_log lg JOIN wo_contractor_log_bill b ON b.log_id = lg.id AND b.status = 'SAVED' JOIN wo_contractor_log_bill_line bl ON bl.bill_id = b.id AND bl.line_code IN ('ADV', 'PROGRESS', 'ADV_DEDUCT', 'RETENTION') WHERE lg.po_id = po.id), 0) / pt.tw
+			       WHEN COALESCE((SELECT SUM(l2.qty_received * l2.unit_price) FROM purchase_order_line l2 WHERE l2.po_id = po.id AND l2.status <> 'CANCELLED'), 0) > 0
+			            THEN pol.qty_received * pol.unit_price * COALESCE((SELECT SUM(bl.amount * `+billSignSQL+`) FROM wo_contractor_log lg JOIN wo_contractor_log_bill b ON b.log_id = lg.id AND b.status = 'SAVED' JOIN wo_contractor_log_bill_line bl ON bl.bill_id = b.id AND bl.line_code IN ('ADV', 'PROGRESS', 'ADV_DEDUCT', 'RETENTION') WHERE lg.po_id = po.id), 0) / (SELECT SUM(l2.qty_received * l2.unit_price) FROM purchase_order_line l2 WHERE l2.po_id = po.id AND l2.status <> 'CANCELLED')
+			            ELSE pol.qty_ordered * pol.unit_price * COALESCE((SELECT SUM(bl.amount * `+billSignSQL+`) FROM wo_contractor_log lg JOIN wo_contractor_log_bill b ON b.log_id = lg.id AND b.status = 'SAVED' JOIN wo_contractor_log_bill_line bl ON bl.bill_id = b.id AND bl.line_code IN ('ADV', 'PROGRESS', 'ADV_DEDUCT', 'RETENTION') WHERE lg.po_id = po.id), 0) / NULLIF((SELECT SUM(l2.qty_ordered * l2.unit_price) FROM purchase_order_line l2 WHERE l2.po_id = po.id AND l2.status <> 'CANCELLED'), 0) END)::float8 AS expense
 			FROM purchase_order_line pol
 			JOIN purchase_order po ON po.id = pol.po_id
+			LEFT JOIN (`+poPaidLineWeightSQL+`) pw ON pw.po_line_id = pol.id
+			LEFT JOIN (SELECT pf.po_id, SUM(pf.w) AS tw FROM (`+poPaidLineWeightSQL+`) pf GROUP BY pf.po_id) pt ON pt.po_id = po.id
 			LEFT JOIN project pj ON pj.project_code = po.project_code
 			LEFT JOIN users uu ON uu.id = COALESCE(po.updated_by, po.created_by)
 			LEFT JOIN material_code mc ON mc.mat_code = pol.mat_code
@@ -239,3 +245,26 @@ func (h *POHandler) CostBudgetPOLines(c *fiber.Ctx) error {
 	}
 	return c.JSON(fiber.Map{"success": true, "data": out})
 }
+
+// poPaidLineWeightSQL: per PO line, the value (qty x unit price) of the goods that arrived under the IC receive documents
+// whose invoice no. (tax invoice, else temporary delivery note) sits on a SAVED AP bill of that PO. A PO's payments are
+// charged to its lines by this weight, so paying the invoice of the first delivery lands on the lines of that delivery.
+const poPaidLineWeightSQL = `SELECT d.po_id, x.po_line_id, SUM(x.w)::float8 AS w FROM (
+		SELECT t.receive_document_id AS doc_id, t.po_line_id, t.qty * pol.unit_price AS w
+		FROM ic_project_receipt_pool_transaction t
+		JOIN purchase_order_line pol ON pol.id = t.po_line_id
+		WHERE t.txn_type = 'RECEIVE' AND t.qty > 0 AND t.receive_document_id IS NOT NULL
+		UNION ALL
+		SELECT st.receive_document_id, pol.id, st.qty * pol.unit_price
+		FROM stock_transaction st
+		JOIN stock_item si ON si.id = st.item_id
+		JOIN ic_po_receive_document d2 ON d2.id = st.receive_document_id
+		JOIN purchase_order_line pol ON pol.po_id = d2.po_id AND pol.mat_code = si.mat_code
+		WHERE st.txn_type = 'IN' AND st.receive_document_id IS NOT NULL
+	) x
+	JOIN ic_po_receive_document d ON d.id = x.doc_id
+	WHERE EXISTS (SELECT 1 FROM wo_contractor_log lg
+	              JOIN wo_contractor_log_bill b ON b.log_id = lg.id AND b.status = 'SAVED'
+	              JOIN wo_contractor_log_bill_invoice i ON i.bill_id = b.id
+	              WHERE lg.po_id = d.po_id AND i.invoice_no = COALESCE(NULLIF(d.tax_invoice_no, ''), d.temp_delivery_no))
+	GROUP BY d.po_id, x.po_line_id`

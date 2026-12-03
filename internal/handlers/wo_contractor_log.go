@@ -283,7 +283,7 @@ func (h *WOContractorLogHandler) Get(c *fiber.Ctx) error {
 	err = h.db.QueryRow(ctx, `
 		SELECT l.wo_id, l.project_code, wo.wo_no, wo.supplier_name, wo.project_code, p.project_name,
 		       wo.project_name_text, wo.contract_description, wo.contract_amount,
-		       NULLIF(substring(s.payment_terms from '[0-9]+'), '')::int
+		       COALESCE(NULLIF(substring(s.payment_terms from '[0-9]+'), '')::int, CASE WHEN s.payment_terms ILIKE '%เงินสด%' OR s.payment_terms ILIKE '%cash%' THEN 0 END)
 		FROM wo_contractor_log l
 		JOIN work_order wo ON wo.id = l.wo_id
 		LEFT JOIN project p ON p.project_code = wo.project_code
@@ -376,7 +376,7 @@ func (h *WOContractorLogHandler) getForPO(c *fiber.Ctx, id int64) error {
 	err := h.db.QueryRow(ctx, `
 		SELECT l.po_id, l.project_code, po.po_no, s.supplier_name, po.project_code, p.project_name,
 		       (COALESCE(po.total_amount,0) - COALESCE(po.discount_amount,0))::float8,
-		       NULLIF(substring(s.payment_terms from '[0-9]+'), '')::int
+		       COALESCE(NULLIF(substring(s.payment_terms from '[0-9]+'), '')::int, CASE WHEN s.payment_terms ILIKE '%เงินสด%' OR s.payment_terms ILIKE '%cash%' THEN 0 END)
 		FROM wo_contractor_log l
 		JOIN purchase_order po ON po.id = l.po_id
 		LEFT JOIN project p ON p.project_code = po.project_code

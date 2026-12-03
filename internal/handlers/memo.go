@@ -313,9 +313,9 @@ func (h *MemoHandler) List(c *fiber.Ctx) error {
 		args = append(args, claims.UserID)
 		i++
 	}
-	if !isMyApprovals { // Project-department users: only their projects (own memos always stay visible)
+	if !isMyApprovals { // Project-department users (not Board/admin): only memos of the projects they are responsible for / involved in
 		up := fmt.Sprintf("$%d", i)
-		where += " AND " + projectScopeSQL(up, "m.project_code", "m.requested_by = "+up)
+		where += " AND " + projectScopeSQL(up, "m.project_code", "")
 		args = append(args, claims.UserID)
 		i++
 	}

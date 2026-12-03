@@ -16757,6 +16757,47 @@ const docTemplate = `{
                 }
             }
         },
+        "/wo-contractor-log/lock/{kind}/{docId}": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "closed = paid in full (a WO holding retention is never closed); can_override = the caller is a Finance Manager (ROLE_M_FINANCE) and may still edit with a reason.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "WOContractorLog"
+                ],
+                "summary": "AP: is the document paid in full (locked)?",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "po | wo | pc",
+                        "name": "kind",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "integer",
+                        "description": "document id",
+                        "name": "docId",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/fiber.Map"
+                        }
+                    }
+                }
+            }
+        },
         "/wo-contractor-log/summary-pc/{pcId}": {
             "get": {
                 "responses": {}
@@ -18399,6 +18440,10 @@ const docTemplate = `{
                         "$ref": "#/definitions/handlers.woBillLine"
                     }
                 },
+                "override_reason": {
+                    "description": "OverrideReason: required (and only accepted from a Finance Manager) to add / change a bill of a document that is already paid in full.",
+                    "type": "string"
+                },
                 "pay_to": {
                     "type": "string"
                 },
@@ -19625,6 +19670,10 @@ const docTemplate = `{
                     "type": "number"
                 },
                 "remarks": {
+                    "type": "string"
+                },
+                "stock_mode": {
+                    "description": "\"ISSUE\" (ตัดเบิก) | \"STOCK_IN\" (เข้าคลัง, needs mat_code). Empty = \"ISSUE\" (older clients).",
                     "type": "string"
                 },
                 "supplier_address": {

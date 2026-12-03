@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 	"strconv"
+	"time"
 
 	"github.com/gofiber/fiber/v2"
 	"github.com/jackc/pgx/v5"
@@ -31,21 +32,23 @@ type woBillInvoice struct {
 }
 
 type woBillRequest struct {
-	BillType              string          `json:"bill_type"` // ADV | PROGRESS | RETENTION
-	InstallmentNo         *int            `json:"installment_no"`
-	ApVoucherNo           *string         `json:"ap_voucher_no"`
-	PayTo                 *string         `json:"pay_to"`
-	CreditTermDays        *int            `json:"credit_term_days"`
-	Description           *string         `json:"description"`
-	ProgressInstallmentNo *int            `json:"progress_installment_no"`
-	ProgressNote          *string         `json:"progress_note"`
-	WhtType               *string         `json:"wht_type"`
+	BillType              string  `json:"bill_type"` // ADV | PROGRESS | RETENTION
+	InstallmentNo         *int    `json:"installment_no"`
+	ApVoucherNo           *string `json:"ap_voucher_no"`
+	PayTo                 *string `json:"pay_to"`
+	CreditTermDays        *int    `json:"credit_term_days"`
+	Description           *string `json:"description"`
+	ProgressInstallmentNo *int    `json:"progress_installment_no"`
+	ProgressNote          *string `json:"progress_note"`
+	WhtType               *string `json:"wht_type"`
 	// RetentionMode: how row 5 (เงินประกันผลงาน) was worked out — EVERY (% of this bill, default) | ONCE (contract x % split over all installments).
 	// Only remembered here; the amount is the RETENTION line.
-	RetentionMode         string          `json:"retention_mode"`
-	Status                string          `json:"status"` // DRAFT (default) | SAVED
-	Lines                 []woBillLine    `json:"lines"`
-	Invoices              []woBillInvoice `json:"invoices"`
+	RetentionMode string `json:"retention_mode"`
+	Status        string `json:"status"` // DRAFT (default) | SAVED
+	// OverrideReason: required (and only accepted from a Finance Manager) to add / change a bill of a document that is already paid in full.
+	OverrideReason string          `json:"override_reason"`
+	Lines          []woBillLine    `json:"lines"`
+	Invoices       []woBillInvoice `json:"invoices"`
 }
 
 // calcWOBillTotals: subtotal = ADV + PROGRESS - ADV_DEDUCT + VAT ("รวมเป็นเงิน (1)"),
@@ -134,7 +137,7 @@ func (h *WOContractorLogHandler) ListBills(c *fiber.Ctx) error {
 		return fiber.NewError(fiber.StatusBadRequest, "invalid id")
 	}
 	rows, err := h.db.Query(context.Background(), `
-		SELECT id, bill_type, installment_no, ap_voucher_no, subtotal, net_amount, status
+		SELECT id, bill_type, installment_no, ap_voucher_no, subtotal, net_amount, status, updated_at
 		FROM wo_contractor_log_bill WHERE log_id = $1 ORDER BY id`, logID)
 	if err != nil {
 		return err
@@ -148,13 +151,15 @@ func (h *WOContractorLogHandler) ListBills(c *fiber.Ctx) error {
 			installmentNo       *int
 			apVoucherNo         *string
 			subtotal, netAmount float64
+			updatedAt           time.Time
 		)
-		if err := rows.Scan(&id, &billType, &installmentNo, &apVoucherNo, &subtotal, &netAmount, &status); err != nil {
+		if err := rows.Scan(&id, &billType, &installmentNo, &apVoucherNo, &subtotal, &netAmount, &status, &updatedAt); err != nil {
 			return err
 		}
 		items = append(items, fiber.Map{
 			"id": id, "bill_type": billType, "installment_no": installmentNo, "ap_voucher_no": apVoucherNo,
 			"subtotal": subtotal, "net_amount": netAmount, "status": status,
+			"paid_at": updatedAt, // when the bill was last saved = the payment date shown in the petty cash payment table
 		})
 	}
 	return c.JSON(fiber.Map{"success": true, "data": items})
@@ -197,6 +202,10 @@ func (h *WOContractorLogHandler) CreateBill(c *fiber.Ctx) error {
 	if !exists {
 		return fiber.NewError(fiber.StatusNotFound, "record not found")
 	}
+	docType, docID, overridden, err := h.requireAPOpen(c, logID, req.OverrideReason)
+	if err != nil {
+		return err
+	}
 
 	subtotal, net := calcWOBillTotals(req.Lines)
 	tx, err := h.db.Begin(ctx)
@@ -223,6 +232,9 @@ func (h *WOContractorLogHandler) CreateBill(c *fiber.Ctx) error {
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return err
+	}
+	if overridden {
+		h.logAPOverride(claims.UserID, docType, docID, &billID, "CREATE_BILL", req.OverrideReason)
 	}
 	return c.Status(fiber.StatusCreated).JSON(fiber.Map{
 		"success": true, "data": fiber.Map{"id": billID, "subtotal": subtotal, "net_amount": net},
@@ -258,6 +270,18 @@ func (h *WOContractorLogHandler) UpdateBill(c *fiber.Ctx) error {
 	}
 	ctx := context.Background()
 
+	var logID int64
+	if err := h.db.QueryRow(ctx, `SELECT log_id FROM wo_contractor_log_bill WHERE id = $1`, billID).Scan(&logID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fiber.NewError(fiber.StatusNotFound, "record not found")
+		}
+		return err
+	}
+	docType, docID, overridden, err := h.requireAPOpen(c, logID, req.OverrideReason)
+	if err != nil {
+		return err
+	}
+
 	subtotal, net := calcWOBillTotals(req.Lines)
 	tx, err := h.db.Begin(ctx)
 	if err != nil {
@@ -292,6 +316,9 @@ func (h *WOContractorLogHandler) UpdateBill(c *fiber.Ctx) error {
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return err
+	}
+	if overridden {
+		h.logAPOverride(claims.UserID, docType, docID, &billID, "UPDATE_BILL", req.OverrideReason)
 	}
 	return c.JSON(fiber.Map{"success": true, "data": fiber.Map{"id": billID, "subtotal": subtotal, "net_amount": net}})
 }

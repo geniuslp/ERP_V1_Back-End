@@ -1985,8 +1985,12 @@ type PayableDoc struct {
 	// APPROVED (อนุมัติแล้ว) or PENDING_APPROVAL (รออนุมัติ; PO PENDING_REAPPROVAL maps here too).
 	// Any other stored status is passed through unchanged.
 	ApprovalStatus string  `json:"approval_status"`
-	PaidAmount     float64 `json:"paid_amount"`
-	RemainingToPay float64 `json:"remaining_to_pay"`
+	// PaidAmount is the payment_log total only; BillsPaid is what the SAVED AP bills paid (PO/WO: ADV + PROGRESS - ADV_DEDUCT,
+	// petty cash: PROGRESS) and RetentionAmount the retention held by them. RemainingToPay already accounts for all three.
+	PaidAmount      float64 `json:"paid_amount"`
+	BillsPaid       float64 `json:"bills_paid"`
+	RetentionAmount float64 `json:"retention_amount"`
+	RemainingToPay  float64 `json:"remaining_to_pay"`
 	// ReceivingStatus is only populated for doc_type='PO' (nil for WO and any other
 	// doc type) — a live-computed aggregate over purchase_order_line vs grn_line, see
 	// FinanceHandler.ListPayableDocs. One of FULLY_RECEIVED/PARTIALLY_RECEIVED/NOT_RECEIVED.
@@ -2143,6 +2147,8 @@ type PettyCashLine struct {
 	WhtPayDate      *string  `json:"wht_pay_date,omitempty"` // YYYY-MM-DD
 	InvoiceNo       *string  `json:"invoice_no"`             // plain (non-tax) invoice
 	InvoiceDate     *string  `json:"invoice_date"`           // YYYY-MM-DD
+	// "ISSUE" (ตัดเบิก: cost to budget only) | "STOCK_IN" (เข้าคลัง: cost to budget + received into stock at APPROVED)
+	StockMode string `json:"stock_mode"`
 
 	// read-only, joined at read time
 	MatNameTH      *string `json:"mat_name_th,omitempty"`
@@ -2198,6 +2204,10 @@ type IcAvailableMaterial struct {
 	CostName       string  `json:"cost_name"`
 	Unit           *string `json:"unit"`
 	QtyOnHand      float64 `json:"qty_on_hand"`
+	// Material subgroup (material_code.subgroup_id -> subgroup) — the picker's "กลุ่มย่อย" filter, same as PO/PR.
+	MatSubgroupID   *int64  `json:"mat_subgroup_id"`
+	MatSubgroupCode *string `json:"mat_subgroup_code"`
+	MatSubgroupName *string `json:"mat_subgroup_name"`
 }
 
 type IcCostCodeOption struct {
@@ -2339,6 +2349,8 @@ type CreatePettyCashLineItem struct {
 	WhtPayDate      string   `json:"wht_pay_date"` // YYYY-MM-DD
 	InvoiceNo       string   `json:"invoice_no"`   // optional plain invoice no (max 50)
 	InvoiceDate     string   `json:"invoice_date"` // optional YYYY-MM-DD
+	// "ISSUE" (ตัดเบิก) | "STOCK_IN" (เข้าคลัง, needs mat_code). Empty = "ISSUE" (older clients).
+	StockMode string `json:"stock_mode"`
 	// Optional manual overrides. nil = calculate automatically (amount*7% / base*rate%).
 	// Only honoured when the matching has_tax_invoice / has_wht flag is on.
 	VatOverride *float64 `json:"vat_override"`

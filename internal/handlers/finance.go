@@ -186,10 +186,9 @@ func (h *FinanceHandler) ListPayableDocs(c *fiber.Ctx) error {
 		// WO has no receiving concept, so this is scoped to doc_type == 'PO' only.
 		if f.DocType == "PO" {
 			where = append(where, "d.deleted_at IS NULL")
-			// The received-goods rule only applies to approved POs: a PO still awaiting approval has
-			// nothing received yet and would otherwise never show under รออนุมัติ.
-			where = append(where, `(d.status <> 'APPROVED' OR EXISTS (SELECT 1 FROM purchase_order_line pol
-				WHERE pol.po_id = d.id AND pol.status <> 'CANCELLED' AND pol.qty_received > 0))`)
+			// Every PO in the list (approved or still awaiting approval / re-approval) must have received something.
+			where = append(where, `EXISTS (SELECT 1 FROM purchase_order_line pol
+				WHERE pol.po_id = d.id AND pol.status <> 'CANCELLED' AND pol.qty_received > 0)`)
 		}
 		i := startIdx
 		if f.ProjectCode != "" {
@@ -292,9 +291,21 @@ func (h *FinanceHandler) ListPayableDocs(c *fiber.Ctx) error {
 		payeeSelect = `COALESCE(NULLIF(d.payee_name, ''), (SELECT u.full_name FROM users u WHERE u.id = d.requested_by))`
 	}
 
+	// The value shown / paid against: PO = value received so far, WO = contract value, PC = total less discount (the same
+	// figure the AP detail page uses), all without VAT / WHT.
+	netSelect := "d.net_amount"
+	switch f.DocType {
+	case "PO":
+		netSelect = poPayableValueSQL
+	case "WO":
+		netSelect = "COALESCE(d.contract_amount, 0)"
+	case "PC":
+		netSelect = "(COALESCE(d.total_amount, 0) - COALESCE(d.discount_amount, 0))"
+	}
+	billsPaidSQL, retentionSQL := payableBillsSQL(f.DocType)
 	projCode, projectsExpr := payableProjectSQL(f.DocType)
 	listSQL :=fmt.Sprintf(`
-		SELECT d.id, d.%s, $1 AS doc_type, %s AS project_code, pj.project_name, d.net_amount, d.status,
+		SELECT d.id, d.%s, $1 AS doc_type, %s AS project_code, pj.project_name, %s AS net_amount, d.status,
 		       COALESCE((SELECT SUM(pl.amount_paid) FROM payment_log pl
 		                 WHERE pl.doc_type = $1 AND pl.doc_id = d.id), 0) AS paid_amount,
 		       %s AS receiving_status,
@@ -303,12 +314,14 @@ func (h *FinanceHandler) ListPayableDocs(c *fiber.Ctx) error {
 		       %s AS supplier_name,
 		       %s AS ap_voucher_nos,
 		       %s AS requested_by_name,
-		       %s AS payee_name
+		       %s AS payee_name,
+		       %s AS bills_paid,
+		       %s AS retention_amount
 		FROM %s d
 		LEFT JOIN project pj ON pj.project_code = %s
 		WHERE %s
 		ORDER BY d.id DESC
-		LIMIT $%d OFFSET $%d`, noCol, projCode, receivingStatusSelect, projectsExpr, payableApprovalStatusSQL, payableSupplierSQL(f.DocType), apVoucherSelect, requestedBySelect, payeeSelect, table, projCode,
+		LIMIT $%d OFFSET $%d`, noCol, projCode, netSelect, receivingStatusSelect, projectsExpr, payableApprovalStatusSQL, payableSupplierSQL(f.DocType), apVoucherSelect, requestedBySelect, payeeSelect, billsPaidSQL, retentionSQL, table, projCode,
 		listClause, nextIdx, nextIdx+1)
 
 	rows, err := h.db.Query(ctx, listSQL, listArgs...)
@@ -321,11 +334,11 @@ func (h *FinanceHandler) ListPayableDocs(c *fiber.Ctx) error {
 	for rows.Next() {
 		var p models.PayableDoc
 		var projectsJSON *string
-		if err := rows.Scan(&p.Id, &p.DocNo, &p.DocType, &p.ProjectCode, &p.ProjectName, &p.NetAmount, &p.Status, &p.PaidAmount, &p.ReceivingStatus, &projectsJSON, &p.ApprovalStatus, &p.SupplierName, &p.ApVoucherNos, &p.RequestedByName, &p.PayeeName); err != nil {
+		if err := rows.Scan(&p.Id, &p.DocNo, &p.DocType, &p.ProjectCode, &p.ProjectName, &p.NetAmount, &p.Status, &p.PaidAmount, &p.ReceivingStatus, &projectsJSON, &p.ApprovalStatus, &p.SupplierName, &p.ApVoucherNos, &p.RequestedByName, &p.PayeeName, &p.BillsPaid, &p.RetentionAmount); err != nil {
 			return err
 		}
 		fillPayableProjects(&p, projectsJSON)
-		p.RemainingToPay = p.NetAmount - p.PaidAmount
+		p.RemainingToPay = math.Max(p.NetAmount-p.RetentionAmount-p.PaidAmount-p.BillsPaid, 0)
 		p.CanRecordPayment = canRecordPayment(p.ReceivingStatus)
 		items = append(items, p)
 	}
@@ -712,21 +725,33 @@ func (h *FinanceHandler) GetPayableDoc(c *fiber.Ctx) error {
 	if docType == "PO" {
 		receiving = poReceivingStatusSelect
 	}
+	detailNet := "d.net_amount"
+	switch docType {
+	case "PO":
+		detailNet = poPayableValueSQL
+	case "WO":
+		detailNet = "COALESCE(d.contract_amount, 0)"
+	case "PC":
+		detailNet = "(COALESCE(d.total_amount, 0) - COALESCE(d.discount_amount, 0))"
+	}
+	billsPaidSQL, retentionSQL := payableBillsSQL(docType)
 	var p models.PayableDoc
 	var projectsJSON *string
 	projCode, projectsExpr := payableProjectSQL(docType)
 	err = h.db.QueryRow(context.Background(), fmt.Sprintf(`
-		SELECT d.id, d.%s, $1::text AS doc_type, %s AS project_code, pj.project_name, d.net_amount, d.status,
+		SELECT d.id, d.%s, $1::text AS doc_type, %s AS project_code, pj.project_name, %s AS net_amount, d.status,
 		       COALESCE((SELECT SUM(pl.amount_paid) FROM payment_log pl
 		                 WHERE pl.doc_type = $1 AND pl.doc_id = d.id), 0) AS paid_amount,
 		       %s AS receiving_status,
 		       %s AS projects_json,
 		       %s AS approval_status,
-		       %s AS supplier_name
+		       %s AS supplier_name,
+		       %s AS bills_paid,
+		       %s AS retention_amount
 		FROM %s d
 		LEFT JOIN project pj ON pj.project_code = %s
-		WHERE d.id = $2`, noCol, projCode, receiving, projectsExpr, payableApprovalStatusSQL, payableSupplierSQL(docType), table, projCode), docType, docID,
-	).Scan(&p.Id, &p.DocNo, &p.DocType, &p.ProjectCode, &p.ProjectName, &p.NetAmount, &p.Status, &p.PaidAmount, &p.ReceivingStatus, &projectsJSON, &p.ApprovalStatus, &p.SupplierName)
+		WHERE d.id = $2`, noCol, projCode, detailNet, receiving, projectsExpr, payableApprovalStatusSQL, payableSupplierSQL(docType), billsPaidSQL, retentionSQL, table, projCode), docType, docID,
+	).Scan(&p.Id, &p.DocNo, &p.DocType, &p.ProjectCode, &p.ProjectName, &p.NetAmount, &p.Status, &p.PaidAmount, &p.ReceivingStatus, &projectsJSON, &p.ApprovalStatus, &p.SupplierName, &p.BillsPaid, &p.RetentionAmount)
 	if err == pgx.ErrNoRows {
 		return fiber.NewError(fiber.StatusNotFound, fmt.Sprintf("ไม่พบเอกสาร %s id %d", docType, docID))
 	}
@@ -734,9 +759,23 @@ func (h *FinanceHandler) GetPayableDoc(c *fiber.Ctx) error {
 		return fiber.NewError(fiber.StatusInternalServerError, "ไม่สามารถโหลดข้อมูลเอกสารได้ กรุณาลองใหม่อีกครั้ง")
 	}
 	fillPayableProjects(&p, projectsJSON)
-	p.RemainingToPay = p.NetAmount - p.PaidAmount
+	p.RemainingToPay = math.Max(p.NetAmount-p.RetentionAmount-p.PaidAmount-p.BillsPaid, 0)
 	p.CanRecordPayment = canRecordPayment(p.ReceivingStatus)
 	return c.JSON(fiber.Map{"success": true, "data": p})
+}
+
+// payableBillsSQL: SQL (alias d) for what the SAVED AP bills of a document paid and the retention they hold.
+func payableBillsSQL(docType string) (paid, retention string) {
+	col := map[string]string{"WO": "wo_id", "PO": "po_id", "PC": "pc_id"}[docType]
+	expr := `CASE l.line_code WHEN 'ADV' THEN l.amount WHEN 'PROGRESS' THEN l.amount WHEN 'ADV_DEDUCT' THEN -l.amount ELSE 0 END`
+	if docType == "PC" {
+		expr = `CASE l.line_code WHEN 'PROGRESS' THEN l.amount ELSE 0 END`
+	}
+	from := ` FROM wo_contractor_log lg JOIN wo_contractor_log_bill b ON b.log_id = lg.id AND b.status = 'SAVED'
+		JOIN wo_contractor_log_bill_line l ON l.bill_id = b.id WHERE lg.` + col + ` = d.id`
+	paid = `COALESCE((SELECT SUM(` + expr + `)` + from + `), 0)::float8`
+	retention = `COALESCE((SELECT SUM(CASE WHEN l.line_code = 'RETENTION' THEN l.amount END)` + from + `), 0)::float8`
+	return
 }
 
 // payableSupplierSQL is the supplier (ร้านค้า) name of a payable document: the supplier master name for PO / WO (WO falls
@@ -753,6 +792,17 @@ func payableSupplierSQL(docType string) string {
 }
 
 // poReceivingStatusSelect is the live receiving_status subquery shared by the list and the single-document GET.
+// poPayableValueSQL is the PO value the AP pages show and pay against (alias d): the plain money amount, i.e. total less
+// discount, WITHOUT VAT and WITHOUT withholding tax. A PO that is not fully received only shows what was received so far:
+// that amount scaled by the received share of the lines (each line capped at its ordered qty, line value before VAT/WHT).
+const poPayableValueSQL = `COALESCE((SELECT CASE
+		WHEN COUNT(*) > 0 AND BOOL_AND(pol.qty_received >= pol.qty_ordered) THEN base.v
+		WHEN SUM(pol.line_net - pol.line_vat + pol.line_wht) > 0 THEN ROUND(base.v * SUM((pol.line_net - pol.line_vat + pol.line_wht) * LEAST(pol.qty_received / pol.qty_ordered, 1)) / SUM(pol.line_net - pol.line_vat + pol.line_wht), 2)
+		ELSE base.v END
+	FROM purchase_order_line pol
+	CROSS JOIN (SELECT COALESCE(d.total_amount, 0) - COALESCE(d.discount_amount, 0) AS v) base
+	WHERE pol.po_id = d.id AND pol.status <> 'CANCELLED' GROUP BY base.v), COALESCE(d.total_amount, 0) - COALESCE(d.discount_amount, 0))`
+
 const poReceivingStatusSelect = `(
 	SELECT CASE
 	    WHEN COUNT(*) > 0 AND BOOL_AND(pol.qty_received >= pol.qty_ordered) THEN 'FULLY_RECEIVED'

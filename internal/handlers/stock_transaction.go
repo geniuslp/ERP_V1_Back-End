@@ -142,6 +142,7 @@ func (h *StockTransactionHandler) List(c *fiber.Ctx) error {
 		LEFT JOIN purchase_request pr_doc ON st.ref_doc_type = 'PR' AND pr_doc.id = st.ref_doc_id
 		LEFT JOIN requisition req_doc ON st.ref_doc_type = 'REQUISITION' AND req_doc.id = st.ref_doc_id
 		LEFT JOIN borrow borrow_doc ON st.ref_doc_type = 'BORROW' AND borrow_doc.id = st.ref_doc_id
+		LEFT JOIN petty_cash_requisition pc_doc ON st.ref_doc_type = 'PETTY_CASH' AND pc_doc.id = st.ref_doc_id
 		LEFT JOIN ic_po_receive_document ic_recv_doc ON ic_recv_doc.id = st.receive_document_id
 		LEFT JOIN ic_po_return_document ic_ret_doc ON ic_ret_doc.id = st.return_document_id
 		LEFT JOIN LATERAL (
@@ -171,7 +172,7 @@ func (h *StockTransactionHandler) List(c *fiber.Ctx) error {
 		       st.from_location, st.to_location, st.qty,
 		       st.qty_before, st.qty_after,
 		       st.ref_doc_type, st.ref_doc_id, st.remarks,
-		       COALESCE(po.po_no, pr_doc.pr_no, req_doc.req_no, borrow_doc.borrow_no, ic_ret_doc.return_no, ic_recv_doc.receive_no, ic_legacy_doc.receive_no) AS ref_doc_no,
+		       COALESCE(po.po_no, pr_doc.pr_no, req_doc.req_no, borrow_doc.borrow_no, pc_doc.pc_no, ic_ret_doc.return_no, ic_recv_doc.receive_no, ic_legacy_doc.receive_no) AS ref_doc_no,
 		       TO_CHAR(st.txn_date, 'YYYY-MM-DD') AS txn_date,
 		       COALESCE(u.full_name, '') AS created_by_name,
 		       st.created_at,

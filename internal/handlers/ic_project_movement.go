@@ -354,6 +354,10 @@ type linkedStockRow struct {
 	CostSubgroupID int64
 	CostCode       string
 	CostName       string // consumed by the picker only; the project stock page deliberately omits cost_name
+	// Material subgroup (material_code.subgroup_id -> subgroup), the "กลุ่มย่อย" the PO/PR picker filters on.
+	MatSubgroupID   *int64
+	MatSubgroupCode *string
+	MatSubgroupName *string
 }
 
 // queryLinkedWarehouseStock returns flat per-item stock straight from stock_item (one row per
@@ -382,9 +386,11 @@ func queryLinkedWarehouseStock(ctx context.Context, db *pgxpool.Pool, matNameID 
 		       si.qty, si.unit_cost, TO_CHAR(si.updated_at, 'YYYY-MM-DD"T"HH24:MI:SS.MS"+07:00"'),
 		       COALESCE(mc.cost_subgroup_id, 0),
 		       COALESCE(` + costCodeSQL("csub","cj","cg","csg") + `, ''),
-		       COALESCE(csg.subgroup_name, '')
+		       COALESCE(csg.subgroup_name, ''),
+		       msg.id, msg.subgroup_code, msg.subgroup_name
 		FROM stock_item si
 		LEFT JOIN material_code mc ON mc.mat_code = si.mat_code
+		LEFT JOIN subgroup msg ON msg.id = mc.subgroup_id
 		LEFT JOIN cost_subgroup csg ON csg.id = mc.cost_subgroup_id
 		LEFT JOIN cost_group cg     ON cg.id = csg.group_id
 		LEFT JOIN cost_job cj       ON cj.id = cg.job_id
@@ -402,7 +408,8 @@ func queryLinkedWarehouseStock(ctx context.Context, db *pgxpool.Pool, matNameID 
 	out := []linkedStockRow{}
 	for rows.Next() {
 		var r linkedStockRow
-		if err := rows.Scan(&r.ItemID, &r.MatCode, &r.MatName, &r.Unit, &r.Qty, &r.UnitCost, &r.UpdatedAt, &r.CostSubgroupID, &r.CostCode, &r.CostName); err != nil {
+		if err := rows.Scan(&r.ItemID, &r.MatCode, &r.MatName, &r.Unit, &r.Qty, &r.UnitCost, &r.UpdatedAt, &r.CostSubgroupID, &r.CostCode, &r.CostName,
+			&r.MatSubgroupID, &r.MatSubgroupCode, &r.MatSubgroupName); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -545,7 +552,8 @@ func (h *IcProjectMovementHandler) availableMaterials(c *fiber.Ctx, projectCode,
 			// cost_subgroup_id/cost_code/cost_name resolved from material_code -> cost_subgroup
 			// (csg.subgroup_name, same source as the normal branch and ToCostCode's name).
 			result = append(result, models.IcAvailableMaterial{MatCode: it.MatCode, MatName: it.MatName, Unit: it.Unit, QtyOnHand: it.Qty,
-				CostSubgroupID: it.CostSubgroupID, CostCode: it.CostCode, CostName: it.CostName})
+				CostSubgroupID: it.CostSubgroupID, CostCode: it.CostCode, CostName: it.CostName,
+				MatSubgroupID: it.MatSubgroupID, MatSubgroupCode: it.MatSubgroupCode, MatSubgroupName: it.MatSubgroupName})
 		}
 		return c.JSON(fiber.Map{"success": true, "data": result})
 	}
@@ -590,9 +598,11 @@ func (h *IcProjectMovementHandler) availableMaterials(c *fiber.Ctx, projectCode,
 		       ` + costCodeSQL("csub","cj","cg","csg") + `,
 		       csg.subgroup_name,
 		       u.unit_name,
-		       `+qtyExpr+`
+		       `+qtyExpr+`,
+		       msg.id, msg.subgroup_code, msg.subgroup_name
 		FROM `+table+` ici
 		JOIN material_code mc      ON mc.mat_code = ici.mat_code
+		LEFT JOIN subgroup msg     ON msg.id = mc.subgroup_id
 		LEFT JOIN mat_name mn      ON mn.id = mc.mat_name_id
 		LEFT JOIN spec_size sp     ON sp.id = mc.spec_id
 		LEFT JOIN brand br ON br.id = mc.brand_id
@@ -610,7 +620,8 @@ func (h *IcProjectMovementHandler) availableMaterials(c *fiber.Ctx, projectCode,
 	result := []models.IcAvailableMaterial{}
 	for rows.Next() {
 		var m models.IcAvailableMaterial
-		if err := rows.Scan(&m.MatCode, &m.MatName, &m.CostSubgroupID, &m.CostCode, &m.CostName, &m.Unit, &m.QtyOnHand); err != nil {
+		if err := rows.Scan(&m.MatCode, &m.MatName, &m.CostSubgroupID, &m.CostCode, &m.CostName, &m.Unit, &m.QtyOnHand,
+			&m.MatSubgroupID, &m.MatSubgroupCode, &m.MatSubgroupName); err != nil {
 			return fiber.NewError(fiber.StatusInternalServerError, err.Error())
 		}
 		result = append(result, m)
@@ -1564,7 +1575,7 @@ func (h *IcProjectMovementHandler) postMovementTx(c *fiber.Ctx, ctx context.Cont
 
 // queryProjectCostTransactions is the shared ic_project_cost_item_transaction history query: used by
 // GET /ic/projects/:projectCode/cost-transactions and GET /stock/by-project/:projectCode/transactions.
-func queryProjectCostTransactions(ctx context.Context, db *pgxpool.Pool, projectCode string, f models.IcProjectCostTransactionFilter) ([]models.IcProjectCostTransaction, int64, int, int, error) {
+func queryProjectCostTransactions(ctx context.Context, db queryRower, projectCode string, f models.IcProjectCostTransactionFilter) ([]models.IcProjectCostTransaction, int64, int, int, error) {
 	page := max(f.Page, 1)
 	size := f.PageSize
 	if size < 1 {
@@ -1616,11 +1627,12 @@ func queryProjectCostTransactions(ctx context.Context, db *pgxpool.Pool, project
 			       CASE WHEN x.txn_type = 'ISSUE_OUT' THEN -x.qty ELSE x.qty END AS qty,
 			       COALESCE(p.last_unit_cost, 0) AS unit_cost,
 			       ml.remarks, x.created_at, x.created_at::date AS txn_date, x.created_by,
-			       CASE WHEN x.txn_type = 'RECEIVE' THEN 'PO'
+			       CASE WHEN x.ref_type = 'PETTY_CASH' THEN 'PETTY_CASH'
+			            WHEN x.txn_type = 'RECEIVE' THEN 'PO'
 			            WHEN x.txn_type = 'RETURN' THEN 'PO_RETURN'
 			            WHEN mv.doc_type = 'TRANSFER' THEN 'MOVEMENT_TRANSFER'
 			            ELSE 'MOVEMENT_ISSUE' END AS ref_type,
-			       x.po_id, x.movement_id
+			       x.po_id, x.movement_id, x.pc_id
 			FROM ic_project_receipt_pool_transaction x
 			JOIN ic_project_receipt_pool p ON p.id = x.receipt_pool_id
 			LEFT JOIN ic_project_movement mv ON mv.id = x.movement_id
@@ -1635,13 +1647,13 @@ func queryProjectCostTransactions(ctx context.Context, db *pgxpool.Pool, project
 			                  WHERE pp.project_code = m.project_code AND pp.mat_code = ml.mat_code
 			                    AND pp.cost_subgroup_id = ml.cost_subgroup_id), 0),
 			       ml.remarks, m.updated_at, COALESCE(m.doc_date, m.updated_at::date), m.updated_by,
-			       'MOVEMENT_ISSUE', NULL::bigint, m.id
+			       'MOVEMENT_ISSUE', NULL::bigint, m.id, NULL::bigint
 			FROM ic_project_movement_line ml
 			JOIN ic_project_movement m ON m.id = ml.movement_id
 			WHERE m.project_code = $1 AND m.doc_type = 'ISSUE' AND m.status = 'POSTED' AND ml.cost_subgroup_id IS NOT NULL
 			UNION ALL
 			SELECT t.id, ici.project_code, ici.mat_code, ici.cost_subgroup_id, t.qty, t.unit_cost,
-			       t.remarks, t.created_at, t.txn_date, t.created_by, t.ref_type, t.po_id, t.movement_id
+			       t.remarks, t.created_at, t.txn_date, t.created_by, t.ref_type, t.po_id, t.movement_id, NULL::bigint
 			FROM ic_project_cost_item_transaction t
 			JOIN ic_project_cost_item ici ON ici.id = t.project_cost_item_id
 			WHERE ici.project_code = $1 AND t.ref_type <> 'MOVEMENT_ISSUE'
@@ -1662,16 +1674,27 @@ func queryProjectCostTransactions(ctx context.Context, db *pgxpool.Pool, project
 			       CASE WHEN st.txn_type = 'IN' THEN st.qty ELSE -st.qty END AS qty,
 			       COALESCE(si.unit_cost, 0) AS unit_cost, st.remarks, st.created_at, st.txn_date, st.created_by,
 			       CASE WHEN st.ref_doc_type = 'PO' THEN 'PO' ELSE 'PO_RETURN' END AS ref_type,
-			       st.ref_doc_id AS po_id, NULL::bigint AS movement_id, st.qty_after AS after_override
+			       st.ref_doc_id AS po_id, NULL::bigint AS movement_id, st.qty_after AS after_override, NULL::bigint AS pc_id
 			FROM stock_transaction st
 			JOIN stock_item si ON si.id = st.item_id
 			JOIN purchase_order po ON po.id = st.ref_doc_id AND po.project_code = $1
 			LEFT JOIN material_code mc ON mc.mat_code = si.mat_code
 			WHERE st.ref_doc_type IN ('PO', 'PO_RETURN')
 			UNION ALL
+			-- petty cash เข้าคลัง lines of this project's documents (stock_transaction.ref_doc_id = the document)
+			SELECT st.id, si.mat_code, COALESCE(mc.cost_subgroup_id, 0), st.qty,
+			       COALESCE(si.unit_cost, 0), st.remarks, st.created_at, st.txn_date, st.created_by,
+			       'PETTY_CASH', NULL::bigint, NULL::bigint, st.qty_after, st.ref_doc_id
+			FROM stock_transaction st
+			JOIN stock_item si ON si.id = st.item_id
+			JOIN petty_cash_requisition pcr ON pcr.id = st.ref_doc_id AND pcr.project_code = $1
+			LEFT JOIN material_code mc ON mc.mat_code = si.mat_code
+			WHERE st.ref_doc_type = 'PETTY_CASH' AND st.txn_type = 'IN'
+			UNION ALL
 			SELECT -x.id, p.mat_code, COALESCE(mc.cost_subgroup_id, 0),
 			       x.qty, COALESCE(p.last_unit_cost, 0), NULL::text, x.created_at, x.created_at::date, x.created_by,
-			       CASE WHEN x.txn_type = 'RECEIVE' THEN 'PO' ELSE 'PO_RETURN' END, x.po_id, NULL::bigint, NULL::numeric
+			       CASE WHEN x.ref_type = 'PETTY_CASH' THEN 'PETTY_CASH' WHEN x.txn_type = 'RECEIVE' THEN 'PO' ELSE 'PO_RETURN' END,
+			       x.po_id, NULL::bigint, NULL::numeric, x.pc_id
 			FROM ic_project_receipt_pool_transaction x
 			JOIN ic_project_receipt_pool p ON p.id = x.receipt_pool_id
 			LEFT JOIN material_code mc ON mc.mat_code = p.mat_code
@@ -1681,7 +1704,7 @@ func queryProjectCostTransactions(ctx context.Context, db *pgxpool.Pool, project
 			       COALESCE(si.unit_cost, 0), ml.remarks, m.updated_at, COALESCE(m.doc_date, m.updated_at::date), m.updated_by,
 			       CASE WHEN m.doc_type = 'TRANSFER' THEN 'MOVEMENT_TRANSFER' ELSE 'MOVEMENT_ISSUE' END, NULL::bigint, m.id,
 			       (SELECT s2.qty_after FROM stock_transaction s2 WHERE s2.ref_doc_type = 'IC_MOVEMENT' AND s2.ref_doc_id = m.id
-			           AND s2.item_id = si.id AND s2.txn_type = 'OUT' ORDER BY s2.id LIMIT 1)
+			           AND s2.item_id = si.id AND s2.txn_type = 'OUT' ORDER BY s2.id LIMIT 1), NULL::bigint
 			FROM ic_project_movement_line ml
 			JOIN ic_project_movement m ON m.id = ml.movement_id
 			LEFT JOIN material_code mc ON mc.mat_code = ml.mat_code
@@ -1692,7 +1715,7 @@ func queryProjectCostTransactions(ctx context.Context, db *pgxpool.Pool, project
 			       COALESCE(si.unit_cost, 0), ml.remarks, m.updated_at, COALESCE(m.doc_date, m.updated_at::date), m.updated_by,
 			       'MOVEMENT_TRANSFER', NULL::bigint, m.id,
 			       (SELECT s2.qty_after FROM stock_transaction s2 WHERE s2.ref_doc_type = 'IC_MOVEMENT' AND s2.ref_doc_id = m.id
-			           AND s2.item_id = si.id AND s2.txn_type = 'IN' ORDER BY s2.id LIMIT 1)
+			           AND s2.item_id = si.id AND s2.txn_type = 'IN' ORDER BY s2.id LIMIT 1), NULL::bigint
 			FROM ic_project_movement_line ml
 			JOIN ic_project_movement m ON m.id = ml.movement_id
 			LEFT JOIN material_code mc ON mc.mat_code = ml.mat_code
@@ -1708,7 +1731,7 @@ func queryProjectCostTransactions(ctx context.Context, db *pgxpool.Pool, project
 			-- shifted by the opening balance this project's history does not show (goods received outside this
 			-- project's own POs), so a balance can never go below 0.
 			SELECT r.id, r.mat_code, r.cost_subgroup_id, r.qty, r.unit_cost, r.remarks, r.created_at, r.txn_date, r.created_by,
-			       r.ref_type, r.po_id, r.movement_id,
+			       r.ref_type, r.po_id, r.movement_id, r.pc_id,
 			       COALESCE(r.after_override,
 			                r.run + GREATEST(0, -MIN(r.run) OVER (PARTITION BY r.mat_code, r.cost_subgroup_id))) AS qty_after
 			FROM run r
@@ -1726,6 +1749,7 @@ func queryProjectCostTransactions(ctx context.Context, db *pgxpool.Pool, project
 		LEFT JOIN cost_subject csub   ON csub.id = cj.subject_id
 		LEFT JOIN purchase_order po   ON po.id = t.po_id
 		LEFT JOIN ic_project_movement m ON m.id = t.movement_id
+		LEFT JOIN petty_cash_requisition pcr ON pcr.id = t.pc_id
 		LEFT JOIN users u             ON u.id = t.created_by`
 
 	var total int64
@@ -1741,7 +1765,7 @@ func queryProjectCostTransactions(ctx context.Context, db *pgxpool.Pool, project
 		       t.cost_subgroup_id,
 		       COALESCE(` + costCodeSQL("csub","cj","cg","csg") + `, ''),
 		       COALESCE(csg.subgroup_name, ''),
-		       CASE WHEN t.ref_type IN ('PO','PO_RETURN') THEN po.po_no ELSE m.doc_no END,
+		       CASE WHEN t.ref_type IN ('PO','PO_RETURN') THEN po.po_no WHEN t.ref_type = 'PETTY_CASH' THEN pcr.pc_no ELSE m.doc_no END,
 		       COALESCE(u.full_name, ''),
 		       COALESCE(u.username, ''),
 		       TO_CHAR(t.created_at, 'YYYY-MM-DD"T"HH24:MI:SS.MS"+07:00"')
