@@ -379,16 +379,30 @@ func (h *PRHandler) createPRTx(ctx context.Context, req models.CreatePRRequest, 
 	}
 	prNo := formatPRNo(now, seq)
 
+	// 0. A Memo PD link must point at an APPROVED Memo PD (same project when the PR has one)
+	if req.MemoPDID != nil {
+		var mpStatus, mpProject string
+		if err := tx.QueryRow(ctx, `SELECT status, project_code FROM memo_pd WHERE id = $1`, *req.MemoPDID).Scan(&mpStatus, &mpProject); err != nil {
+			return 0, "", fiber.NewError(fiber.StatusBadRequest, "ไม่พบ Memo PD ที่อ้างอิง")
+		}
+		if mpStatus != "APPROVED" {
+			return 0, "", fiber.NewError(fiber.StatusBadRequest, "Memo PD ที่อ้างอิงยังไม่ได้รับการอนุมัติ")
+		}
+		if req.ProjectCode != nil && *req.ProjectCode != "" && *req.ProjectCode != mpProject {
+			return 0, "", fiber.NewError(fiber.StatusBadRequest, "Memo PD ที่อ้างอิงอยู่คนละโครงการกับ PR")
+		}
+	}
+
 	// 1. Insert PR header
 	var prID int64
 	err = tx.QueryRow(ctx, `
 		INSERT INTO purchase_request
 		    (pr_no, pr_date, requested_by, location_text, warehouse_code, required_date,
-		     project_code, dept_code, status, order_type, pr_type, job_code, remarks, memo_id, created_at, updated_at, created_by, updated_by)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,now(),now(),$15,$15)
+		     project_code, dept_code, status, order_type, pr_type, job_code, remarks, memo_id, memo_pd_id, created_at, updated_at, created_by, updated_by)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$16,now(),now(),$15,$15)
 		RETURNING id`,
 		prNo, req.PRDate, req.RequestedBy, req.LocationText, req.WarehouseCode,
-		req.RequiredDate, req.ProjectCode, req.DeptCode, "DRAFT", req.OrderType, req.PRType, req.JobCode, req.Remarks, req.MemoID, req.CreatedBy,
+		req.RequiredDate, req.ProjectCode, req.DeptCode, "DRAFT", req.OrderType, req.PRType, req.JobCode, req.Remarks, req.MemoID, req.CreatedBy, req.MemoPDID,
 	).Scan(&prID)
 	if err != nil {
 		var pgErr *pgconn.PgError

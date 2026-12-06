@@ -1,0 +1,1039 @@
+package handlers
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"erp-api/internal/middleware"
+
+	"github.com/gofiber/fiber/v2"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// MemoPDHandler serves Memo > 1. สร้างใบบันทึก > 1.2 (Production) (migration 086).
+// Status: DRAFT -> PENDING_APPROVAL (รออนุมัติ) -> APPROVED | REJECTED. The approver picked on the form is stored; the approval flow is not wired yet.
+// Items: METAL needs the Net Bom / Scrap block (2) when submitted; the IC block (3: A, B, scrap note) is recorded only after
+// the goods are received; SUPPORT_FITTING carries neither.
+// scrap_pct = (scrap_qty_plan - net_bom) / net_bom * 100 is always computed here, never trusted from the client.
+// Only the requester edits, while DRAFT / PENDING_APPROVAL / REJECTED. Visibility = the usual project rule plus requester / approver.
+type MemoPDHandler struct{ db *pgxpool.Pool }
+
+func NewMemoPDHandler(db *pgxpool.Pool) *MemoPDHandler { return &MemoPDHandler{db: db} }
+
+const (
+	memoPDMaxItems = 200
+	memoPDMaxFiles = 10
+)
+
+// memoPDWorkGroups: the fixed "แผนกที่รับผิดชอบ" list of a Memo PD item (stored in memo_pd_item.dept_code, migration 087).
+var memoPDWorkGroups = map[string]bool{
+	"CUT_BEND_PUNCH": true, "TURN_SAW_DRILL": true, "ASSEMBLE_WELD_GRIND": true, "PAINT": true, "ASSEMBLE_TEST": true,
+}
+
+func formatMemoPDNo(now time.Time, seq int64) string {
+	return fmt.Sprintf("MEMPD%s-%04d", now.Format("200601"), seq) // MEMPD + YYYYMM - NNNN (e.g. MEMPD202612-0001)
+}
+
+type memoPDItem struct {
+	ID           int64    `json:"id,omitempty"`
+	LineNo       int      `json:"line_no"`
+	ItemType     string   `json:"item_type"` // METAL | SUPPORT_FITTING
+	MatCode      string   `json:"mat_code"`
+	MatName      string   `json:"mat_name"`
+	Qty          float64  `json:"qty"`
+	Unit         string   `json:"unit"`
+	NetBom       *float64 `json:"net_bom"`
+	NetBomUnit   *string  `json:"net_bom_unit"`
+	ScrapQtyPlan *float64 `json:"scrap_qty_plan"`
+	ScrapPct     *float64 `json:"scrap_pct"`
+	DeptCode     *string  `json:"dept_code"`
+	UsedQty      *float64 `json:"used_qty"`
+	ScrapQty     *float64 `json:"scrap_qty"`
+	ScrapNote    *string  `json:"scrap_note"`
+}
+
+type memoPDAttachment struct {
+	ID         int64     `json:"id"`
+	FileName   string    `json:"file_name"`
+	FilePath   string    `json:"file_path"`
+	FileSize   *int64    `json:"file_size"`
+	FileType   *string   `json:"file_type"`
+	UploadedAt time.Time `json:"uploaded_at"`
+}
+
+type memoPD struct {
+	ID                  int64              `json:"id"`
+	MemoPDNo            string             `json:"memo_pd_no"`
+	ProjectCode         string             `json:"project_code"`
+	ProjectName         *string            `json:"project_name"`
+	JobCode             *string            `json:"job_code"`
+	DeliveryPlace       *string            `json:"delivery_place"`
+	ReceivedDrawingDate *string            `json:"received_drawing_date"`
+	NeedDate            *string            `json:"need_date"`
+	SiteDeliveryDate    *string            `json:"site_delivery_date"`
+	RequestedBy         int64              `json:"requested_by"`
+	RequestedByName     *string            `json:"requested_by_name"`
+	ApproverID          *int64             `json:"approver_id"`
+	ApproverName        *string            `json:"approver_name"`
+	Remark              *string            `json:"remark"`
+	Status              string             `json:"status"`
+	SubmittedAt         *time.Time         `json:"submitted_at"`
+	CreatedAt           time.Time          `json:"created_at"`
+	ApprovedAt          *time.Time         `json:"approved_at"`
+	RejectReason        *string            `json:"reject_reason"`
+	CanApprove          bool               `json:"can_approve"`
+	CanFillIC           bool               `json:"can_fill_ic"` // approver, APPROVED: may record block 3 (Qty ที่เบิกใช้ / Scrap Qty)
+	ICNotified          bool               `json:"ic_notified"`  // every PO of this Memo PD was received and the approver was told
+	CanEdit             bool               `json:"can_edit"`
+	Items               []memoPDItem       `json:"items,omitempty"`
+	Attachments         []memoPDAttachment `json:"attachments,omitempty"`
+}
+
+const memoPDSelectSQL = `
+	SELECT m.id, m.memo_pd_no, m.project_code, p.project_name, m.job_code, m.delivery_place,
+	       m.received_drawing_date::text, m.need_date::text, m.site_delivery_date::text,
+	       m.requested_by, COALESCE(NULLIF(u.full_name, ''), u.username), m.approver_id,
+	       COALESCE(NULLIF(au.full_name, ''), au.username), m.remark, m.status, m.submitted_at, m.created_at, m.approved_at, m.reject_reason
+	FROM memo_pd m
+	LEFT JOIN project p ON p.project_code = m.project_code
+	LEFT JOIN users u ON u.id = m.requested_by
+	LEFT JOIN users au ON au.id = m.approver_id`
+
+func memoPDScopeSQL(userParam string) string {
+	return projectScopeSQL(userParam, "m.project_code", "m.requested_by = "+userParam+" OR m.approver_id = "+userParam)
+}
+
+// Same rule as Memo: the creator edits / deletes while DRAFT, PENDING_APPROVAL or REJECTED; APPROVED / CANCELLED are locked.
+// Editing while pending does not reset the status (the in-flight approval continues against the edited content).
+func memoPDEditable(status string) bool {
+	return status == "DRAFT" || status == "PENDING_APPROVAL" || status == "REJECTED"
+}
+
+func (m *memoPD) flags(userID int64) {
+	m.CanEdit = m.RequestedBy == userID && memoPDEditable(m.Status)
+	m.CanApprove = m.Status == "PENDING_APPROVAL" && m.ApproverID != nil && *m.ApproverID == userID
+	m.CanFillIC = m.Status == "APPROVED" && m.ApproverID != nil && *m.ApproverID == userID
+}
+
+func (h *MemoPDHandler) load(ctx context.Context, id, userID int64) (*memoPD, error) {
+	var m memoPD
+	err := h.db.QueryRow(ctx, memoPDSelectSQL+` WHERE m.id = $1 AND `+memoPDScopeSQL("$2::bigint"), id, userID).Scan(
+		&m.ID, &m.MemoPDNo, &m.ProjectCode, &m.ProjectName, &m.JobCode, &m.DeliveryPlace,
+		&m.ReceivedDrawingDate, &m.NeedDate, &m.SiteDeliveryDate,
+		&m.RequestedBy, &m.RequestedByName, &m.ApproverID, &m.ApproverName, &m.Remark, &m.Status, &m.SubmittedAt, &m.CreatedAt, &m.ApprovedAt, &m.RejectReason)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	m.Items = []memoPDItem{}
+	rows, err := h.db.Query(ctx, `
+		SELECT id, line_no, item_type, mat_code, mat_name, qty::float8, unit, net_bom::float8, net_bom_unit,
+		       scrap_qty_plan::float8, scrap_pct::float8, dept_code, used_qty::float8, scrap_qty::float8, scrap_note
+		FROM memo_pd_item WHERE memo_pd_id = $1 ORDER BY line_no`, id)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var it memoPDItem
+		if err := rows.Scan(&it.ID, &it.LineNo, &it.ItemType, &it.MatCode, &it.MatName, &it.Qty, &it.Unit, &it.NetBom, &it.NetBomUnit,
+			&it.ScrapQtyPlan, &it.ScrapPct, &it.DeptCode, &it.UsedQty, &it.ScrapQty, &it.ScrapNote); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		m.Items = append(m.Items, it)
+	}
+	rows.Close()
+	m.Attachments = []memoPDAttachment{}
+	rows, err = h.db.Query(ctx, `
+		SELECT id, file_name, file_path, file_size, file_type, uploaded_at
+		FROM memo_pd_attachment WHERE memo_pd_id = $1 ORDER BY id`, id)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var a memoPDAttachment
+		if err := rows.Scan(&a.ID, &a.FileName, &a.FilePath, &a.FileSize, &a.FileType, &a.UploadedAt); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		a.FilePath = toAbsoluteFileURL(a.FilePath)
+		m.Attachments = append(m.Attachments, a)
+	}
+	rows.Close()
+	_ = h.db.QueryRow(ctx, `SELECT ic_notified_at IS NOT NULL FROM memo_pd WHERE id = $1`, id).Scan(&m.ICNotified)
+	m.flags(userID)
+	return &m, nil
+}
+
+// Get  GET /memo-pd/:id
+func (h *MemoPDHandler) Get(c *fiber.Ctx) error {
+	claims := middleware.GetClaims(c)
+	if claims == nil {
+		return fiber.NewError(fiber.StatusUnauthorized, "unauthorized")
+	}
+	id, err := strconv.ParseInt(c.Params("id"), 10, 64)
+	if err != nil {
+		return fiber.NewError(fiber.StatusBadRequest, "invalid id")
+	}
+	// opened from 1.2 (edit), 2.2 (view) or 3.2 (approve): any of the three read rights is enough
+	okMenu := false
+	for _, mc := range []string{"MENU_MEMO_PD_CREATE", "MENU_MEMO_PD_LIST", "MENU_MEMO_PD_APPROVAL"} {
+		if middleware.UserCanMenu(c.Context(), h.db, claims.UserID, mc, "read") {
+			okMenu = true
+			break
+		}
+	}
+	if !okMenu {
+		return fiber.NewError(fiber.StatusForbidden, "ไม่มีสิทธิ์เข้าถึง")
+	}
+	m, err := h.load(context.Background(), id, claims.UserID)
+	if err != nil {
+		return err
+	}
+	if m == nil {
+		return fiber.NewError(fiber.StatusNotFound, "ไม่พบใบบันทึก Memo PD")
+	}
+	return c.JSON(fiber.Map{"success": true, "data": m})
+}
+
+// memoPDPayload is the "data" field (JSON) of the multipart create/update request; files come in "files".
+type memoPDPayload struct {
+	Action              string       `json:"action"` // draft | submit
+	ProjectCode         string       `json:"project_code"`
+	JobCode             *string      `json:"job_code"`
+	DeliveryPlace       *string      `json:"delivery_place"`
+	ReceivedDrawingDate *string      `json:"received_drawing_date"`
+	NeedDate            *string      `json:"need_date"`
+	SiteDeliveryDate    *string      `json:"site_delivery_date"`
+	ApproverID          *int64       `json:"approver_id"`
+	Remark              *string      `json:"remark"`
+	Items               []memoPDItem `json:"items"`
+	RemoveAttachmentIDs []int64      `json:"remove_attachment_ids"` // update only
+}
+
+func memoPDParse(c *fiber.Ctx) (*memoPDPayload, []erpIssueFile, error) {
+	var p memoPDPayload
+	raw := c.FormValue("data")
+	if raw == "" {
+		raw = string(c.Body())
+	}
+	if err := json.Unmarshal([]byte(raw), &p); err != nil {
+		return nil, nil, fiber.NewError(fiber.StatusBadRequest, "invalid body")
+	}
+	files, err := erpIssueFormFiles(c)
+	if err != nil {
+		return nil, nil, err
+	}
+	return &p, files, nil
+}
+
+func memoPDValidDate(label string, v *string) error {
+	if v == nil {
+		return nil
+	}
+	if _, err := time.Parse("2006-01-02", *v); err != nil {
+		return fiber.NewError(fiber.StatusBadRequest, label+"ไม่ถูกต้อง")
+	}
+	return nil
+}
+
+func memoPDBad(f float64) bool { return math.IsNaN(f) || math.IsInf(f, 0) }
+
+// validate normalises p and checks it. Draft only needs a project; submit adds the "complete form" rules.
+func (p *memoPDPayload) validate() error {
+	if p.Action != "draft" && p.Action != "submit" {
+		return fiber.NewError(fiber.StatusBadRequest, "action ต้องเป็น draft หรือ submit")
+	}
+	submit := p.Action == "submit"
+	p.ProjectCode = strings.TrimSpace(p.ProjectCode)
+	p.JobCode, p.DeliveryPlace, p.Remark = trimPtr(p.JobCode), trimPtr(p.DeliveryPlace), trimPtr(p.Remark)
+	p.ReceivedDrawingDate, p.NeedDate, p.SiteDeliveryDate = trimPtr(p.ReceivedDrawingDate), trimPtr(p.NeedDate), trimPtr(p.SiteDeliveryDate)
+	if p.ApproverID != nil && *p.ApproverID <= 0 {
+		p.ApproverID = nil
+	}
+	switch {
+	case p.ProjectCode == "":
+		return fiber.NewError(fiber.StatusBadRequest, "กรุณาเลือกโครงการ")
+	case len(p.Items) > memoPDMaxItems:
+		return fiber.NewError(fiber.StatusBadRequest, fmt.Sprintf("รายการได้ไม่เกิน %d รายการ", memoPDMaxItems))
+	case p.DeliveryPlace != nil && utf8.RuneCountInString(*p.DeliveryPlace) > 255:
+		return fiber.NewError(fiber.StatusBadRequest, "ชื่อผู้ขอผลิตชิ้นงานยาวเกิน 255 ตัวอักษร")
+	case p.Remark != nil && utf8.RuneCountInString(*p.Remark) > 200:
+		return fiber.NewError(fiber.StatusBadRequest, "หมายเหตุยาวเกิน 200 ตัวอักษร")
+	}
+	for _, d := range []struct {
+		label string
+		v     *string
+	}{{"วันที่ได้รับแบบ", p.ReceivedDrawingDate}, {"วันที่ต้องการวัตถุดิบ", p.NeedDate}, {"วันที่ต้องส่งชิ้นงาน", p.SiteDeliveryDate}} {
+		if err := memoPDValidDate(d.label, d.v); err != nil {
+			return err
+		}
+	}
+	if submit {
+		switch {
+		case p.JobCode == nil:
+			return fiber.NewError(fiber.StatusBadRequest, "กรุณาเลือกประเภทงาน (Job)")
+		case p.SiteDeliveryDate == nil:
+			return fiber.NewError(fiber.StatusBadRequest, "กรุณาระบุวันที่ต้องส่งชิ้นงาน")
+		case p.ApproverID == nil:
+			return fiber.NewError(fiber.StatusBadRequest, "กรุณาเลือกผู้อนุมัติ")
+		case len(p.Items) == 0:
+			return fiber.NewError(fiber.StatusBadRequest, "กรุณาเพิ่มรายการอย่างน้อย 1 รายการ")
+		}
+	}
+	for i := range p.Items {
+		if err := p.Items[i].normalise(i+1, submit); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// normalise trims one item, forces the SUPPORT_FITTING rule (no Net Bom / Scrap / IC data) and computes scrap_pct.
+func (it *memoPDItem) normalise(lineNo int, submit bool) error {
+	it.LineNo = lineNo
+	it.MatCode, it.MatName, it.Unit = strings.TrimSpace(it.MatCode), strings.TrimSpace(it.MatName), strings.TrimSpace(it.Unit)
+	if it.ItemType == "" {
+		it.ItemType = "METAL"
+	}
+	bad := func(msg string) error {
+		return fiber.NewError(fiber.StatusBadRequest, fmt.Sprintf("รายการที่ %d: %s", lineNo, msg))
+	}
+	switch {
+	case it.ItemType != "METAL" && it.ItemType != "SUPPORT_FITTING":
+		return bad("ประเภทต้องเป็น Metal หรือ Support Fitting")
+	case it.Qty < 0 || memoPDBad(it.Qty):
+		return bad("จำนวนต้องไม่ติดลบ")
+	case utf8.RuneCountInString(it.MatCode) > 50:
+		return bad("MatCode ยาวเกิน 50 ตัวอักษร")
+	case utf8.RuneCountInString(it.MatName) > 500:
+		return bad("ชื่อวัสดุยาวเกิน 500 ตัวอักษร")
+	case utf8.RuneCountInString(it.Unit) > 50:
+		return bad("หน่วยยาวเกิน 50 ตัวอักษร")
+	case it.MatCode == "" || it.MatName == "":
+		return bad("กรุณาเลือกวัสดุ")
+	case it.Unit == "":
+		return bad("กรุณาระบุหน่วย")
+	}
+
+	if it.ItemType == "SUPPORT_FITTING" { // blocks 2 and 3 are not used
+		it.NetBom, it.NetBomUnit, it.ScrapQtyPlan, it.ScrapPct = nil, nil, nil, nil
+		it.DeptCode, it.UsedQty, it.ScrapQty, it.ScrapNote = nil, nil, nil, nil
+		return nil
+	}
+
+	// Block 3 (A, B, scrap note) is recorded only after the goods are received (receiving flow not built yet):
+	// whatever a create/update sends for it is ignored.
+	it.UsedQty, it.ScrapQty, it.ScrapNote = nil, nil, nil
+	// แผนกที่รับผิดชอบ is set at approval time only: whatever a create/update sends for it is ignored.
+	it.DeptCode = nil
+	it.NetBomUnit = trimPtr(it.NetBomUnit)
+	for _, f := range []*float64{it.NetBom, it.ScrapQtyPlan, it.UsedQty, it.ScrapQty} {
+		if f != nil && (*f < 0 || memoPDBad(*f)) {
+			return bad("ตัวเลขในส่วน Net Bom / Scrap ต้องไม่ติดลบ")
+		}
+	}
+	if it.NetBomUnit != nil && *it.NetBomUnit != "kg" && *it.NetBomUnit != "m" {
+		return bad("หน่วย Net Bom ต้องเป็น kg หรือ m")
+	}
+	// scrap_pct (5) = (7 - 3) / 3 x 100, only when both are present and Net Bom > 0
+	it.ScrapPct = nil
+	if it.NetBom != nil && it.ScrapQtyPlan != nil && *it.NetBom > 0 {
+		v := math.Round(((*it.ScrapQtyPlan-*it.NetBom) / *it.NetBom * 100)*10000) / 10000
+		it.ScrapPct = &v
+	}
+	// METAL: block 2 is required on submit (block 3 is not: it is recorded after the goods are received).
+	// แผนกที่รับผิดชอบ (dept_code) is NOT checked here: it is validated when the document is approved (approval flow not wired yet).
+	if submit {
+		switch {
+		case it.NetBom == nil || *it.NetBom <= 0:
+			return bad("Metal: กรุณาระบุปริมาณตามแบบ Net Bom")
+		case it.NetBomUnit == nil:
+			return bad("Metal: กรุณาเลือกหน่วย Net Bom")
+		case it.ScrapQtyPlan == nil:
+			return bad("Metal: กรุณาระบุ Scrap Qty.")
+		}
+	}
+	return nil
+}
+
+// checkRefs: project usable by the caller and (when given) job_code in the project's job_codes, work groups valid,
+// approver in the MEMO_PD eligible pool (Approval Matrix, migration 089).
+func (h *MemoPDHandler) checkRefs(ctx context.Context, tx pgx.Tx, userID int64, p *memoPDPayload) error {
+	var projectOK, jobOK bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM project WHERE project_code = $2::varchar)
+		       AND COALESCE(`+projectRelatedScopeSQL("$1::bigint", "$2::varchar")+`, false),
+		       $3::varchar IS NULL OR EXISTS (SELECT 1 FROM project WHERE project_code = $2::varchar AND $3::varchar = ANY(COALESCE(job_codes, '{}')))`,
+		userID, p.ProjectCode, p.JobCode).Scan(&projectOK, &jobOK); err != nil {
+		return err
+	}
+	switch {
+	case !projectOK:
+		return fiber.NewError(fiber.StatusBadRequest, "ไม่พบโครงการ หรือไม่มีสิทธิ์ในโครงการนี้")
+	case !jobOK:
+		return fiber.NewError(fiber.StatusBadRequest, "ประเภทงานนี้ไม่อยู่ในโครงการที่เลือก")
+	}
+	for _, it := range p.Items {
+		if it.DeptCode != nil && !memoPDWorkGroups[*it.DeptCode] {
+			return fiber.NewError(fiber.StatusBadRequest, fmt.Sprintf("รายการที่ %d: แผนกที่รับผิดชอบไม่ถูกต้อง", it.LineNo))
+		}
+	}
+	if p.ApproverID != nil {
+		ok, err := isEligibleApproverPick(ctx, tx, "MEMO_PD", *p.ApproverID)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fiber.NewError(fiber.StatusBadRequest, "ผู้อนุมัติที่เลือกไม่มีสิทธิ์อนุมัติใบบันทึก")
+		}
+	}
+	return nil
+}
+
+func (h *MemoPDHandler) writeItems(ctx context.Context, tx pgx.Tx, id int64, items []memoPDItem) error {
+	if _, err := tx.Exec(ctx, `DELETE FROM memo_pd_item WHERE memo_pd_id = $1`, id); err != nil {
+		return err
+	}
+	for _, it := range items {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO memo_pd_item (memo_pd_id, line_no, item_type, mat_code, mat_name, qty, unit, net_bom, net_bom_unit,
+			                          scrap_qty_plan, scrap_pct, dept_code, used_qty, scrap_qty, scrap_note)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+			id, it.LineNo, it.ItemType, it.MatCode, it.MatName, it.Qty, it.Unit, it.NetBom, it.NetBomUnit,
+			it.ScrapQtyPlan, it.ScrapPct, it.DeptCode, it.UsedQty, it.ScrapQty, it.ScrapNote); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func memoPDSaveFiles(ctx context.Context, c *fiber.Ctx, tx pgx.Tx, id, userID int64, files []erpIssueFile) ([]string, error) {
+	if len(files) == 0 {
+		return nil, nil
+	}
+	dir := uploadDiskDir("memo-pd", strconv.FormatInt(id, 10))
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return nil, fiber.NewError(fiber.StatusInternalServerError, "ไม่สามารถบันทึกไฟล์ได้")
+	}
+	var saved []string
+	for _, f := range files {
+		rnd := make([]byte, 6)
+		if _, err := rand.Read(rnd); err != nil {
+			erpIssueRemoveFiles(saved)
+			return nil, fiber.NewError(fiber.StatusInternalServerError, "ไม่สามารถบันทึกไฟล์ได้")
+		}
+		path := filepath.Join(dir, fmt.Sprintf("%d_%s%s", time.Now().UnixMilli(), hex.EncodeToString(rnd), f.ext))
+		if err := c.SaveFile(f.header, path); err != nil {
+			erpIssueRemoveFiles(saved)
+			return nil, fiber.NewError(fiber.StatusInternalServerError, "ไม่สามารถบันทึกไฟล์ได้")
+		}
+		saved = append(saved, path)
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO memo_pd_attachment (memo_pd_id, file_name, file_path, file_size, file_type, uploaded_by)
+			VALUES ($1,$2,$3,$4,$5,$6)`, id, f.name, uploadURLPath(path), f.header.Size, f.mimeType, userID); err != nil {
+			erpIssueRemoveFiles(saved)
+			return nil, fiber.NewError(fiber.StatusInternalServerError, "ไม่สามารถบันทึกไฟล์แนบได้")
+		}
+	}
+	return saved, nil
+}
+
+func (p *memoPDPayload) targetStatus() string {
+	if p.Action == "submit" {
+		return "PENDING_APPROVAL"
+	}
+	return "DRAFT"
+}
+
+func memoPDSavedMsg(status string) string {
+	if status == "PENDING_APPROVAL" {
+		return "บันทึกใบบันทึก Memo PD เรียบร้อย"
+	}
+	return "บันทึกร่างเรียบร้อย"
+}
+
+// Create  POST /memo-pd  (multipart: data = JSON memoPDPayload, files = attachments; or plain JSON)
+func (h *MemoPDHandler) Create(c *fiber.Ctx) error {
+	claims := middleware.GetClaims(c)
+	if claims == nil {
+		return fiber.NewError(fiber.StatusUnauthorized, "unauthorized")
+	}
+	p, files, err := memoPDParse(c)
+	if err != nil {
+		return err
+	}
+	if err := p.validate(); err != nil {
+		return err
+	}
+	if len(files) > memoPDMaxFiles {
+		return fiber.NewError(fiber.StatusBadRequest, fmt.Sprintf("แนบไฟล์ได้ไม่เกิน %d ไฟล์", memoPDMaxFiles))
+	}
+	ctx := context.Background()
+	tx, err := h.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if err := h.checkRefs(ctx, tx, claims.UserID, p); err != nil {
+		return err
+	}
+	now := bangkokNow()
+	seq, err := nextMonthlyNumber(ctx, tx, "memo_pd_number_counter", now)
+	if err != nil {
+		return err
+	}
+	status := p.targetStatus()
+	var id int64
+	if err := tx.QueryRow(ctx, `
+		INSERT INTO memo_pd (memo_pd_no, project_code, job_code, delivery_place, received_drawing_date, need_date, site_delivery_date,
+		                     requested_by, approver_id, remark, status, submitted_at, updated_by)
+		VALUES ($1,$2,$3,$4,$5::date,$6::date,$7::date,$8,$9,$10,$11::varchar, CASE WHEN $11::varchar <> 'DRAFT' THEN now() END, $8)
+		RETURNING id`,
+		formatMemoPDNo(now, seq), p.ProjectCode, p.JobCode, p.DeliveryPlace, p.ReceivedDrawingDate, p.NeedDate, p.SiteDeliveryDate,
+		claims.UserID, p.ApproverID, p.Remark, status).Scan(&id); err != nil {
+		return err
+	}
+	if err := h.writeItems(ctx, tx, id, p.Items); err != nil {
+		return err
+	}
+	saved, err := memoPDSaveFiles(ctx, c, tx, id, claims.UserID, files)
+	if err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		erpIssueRemoveFiles(saved)
+		return err
+	}
+	m, err := h.load(ctx, id, claims.UserID)
+	if err != nil {
+		return err
+	}
+	return c.Status(fiber.StatusCreated).JSON(fiber.Map{"success": true, "message": memoPDSavedMsg(status), "data": m})
+}
+
+// Update  PUT /memo-pd/:id — requester only, DRAFT / PENDING_APPROVAL / REJECTED. Same body as Create (+ remove_attachment_ids).
+func (h *MemoPDHandler) Update(c *fiber.Ctx) error {
+	claims := middleware.GetClaims(c)
+	if claims == nil {
+		return fiber.NewError(fiber.StatusUnauthorized, "unauthorized")
+	}
+	id, err := strconv.ParseInt(c.Params("id"), 10, 64)
+	if err != nil {
+		return fiber.NewError(fiber.StatusBadRequest, "invalid id")
+	}
+	p, files, err := memoPDParse(c)
+	if err != nil {
+		return err
+	}
+	if err := p.validate(); err != nil {
+		return err
+	}
+	ctx := context.Background()
+	tx, err := h.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	var status string
+	var owner int64
+	if err := tx.QueryRow(ctx, `SELECT status, requested_by FROM memo_pd WHERE id = $1 FOR UPDATE`, id).Scan(&status, &owner); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fiber.NewError(fiber.StatusNotFound, "ไม่พบใบบันทึก Memo PD")
+		}
+		return err
+	}
+	if owner != claims.UserID {
+		return fiber.NewError(fiber.StatusForbidden, "แก้ไขได้เฉพาะผู้จัดทำ")
+	}
+	if !memoPDEditable(status) {
+		return fiber.NewError(fiber.StatusConflict, "ใบบันทึกนี้อนุมัติแล้วหรือถูกยกเลิก แก้ไขไม่ได้")
+	}
+	if err := h.checkRefs(ctx, tx, claims.UserID, p); err != nil {
+		return err
+	}
+
+	var removedPaths []string
+	if len(p.RemoveAttachmentIDs) > 0 {
+		rows, err := tx.Query(ctx, `DELETE FROM memo_pd_attachment WHERE memo_pd_id = $1 AND id = ANY($2) RETURNING file_path`, id, p.RemoveAttachmentIDs)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var fp string
+			if err := rows.Scan(&fp); err != nil {
+				rows.Close()
+				return err
+			}
+			removedPaths = append(removedPaths, fp)
+		}
+		rows.Close()
+	}
+	var have int
+	if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM memo_pd_attachment WHERE memo_pd_id = $1`, id).Scan(&have); err != nil {
+		return err
+	}
+	if have+len(files) > memoPDMaxFiles {
+		return fiber.NewError(fiber.StatusBadRequest, fmt.Sprintf("แนบไฟล์ได้ไม่เกิน %d ไฟล์", memoPDMaxFiles))
+	}
+
+	// DRAFT: draft stays DRAFT, submit -> PENDING_APPROVAL. PENDING_APPROVAL / REJECTED: a plain save keeps the status,
+	// submit (re)sends it for approval (REJECTED -> PENDING_APPROVAL).
+	newStatus := p.targetStatus()
+	if p.Action != "submit" && status != "DRAFT" {
+		newStatus = status
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE memo_pd SET project_code=$1, job_code=$2, delivery_place=$3, received_drawing_date=$4::date, need_date=$5::date,
+		       site_delivery_date=$6::date, approver_id=$7, remark=$8, status=$9::varchar, updated_at=now(), updated_by=$10,
+		       submitted_at = CASE WHEN $9::varchar <> 'DRAFT' AND submitted_at IS NULL THEN now() ELSE submitted_at END
+		WHERE id=$11`,
+		p.ProjectCode, p.JobCode, p.DeliveryPlace, p.ReceivedDrawingDate, p.NeedDate, p.SiteDeliveryDate,
+		p.ApproverID, p.Remark, newStatus, claims.UserID, id); err != nil {
+		return err
+	}
+	if err := h.writeItems(ctx, tx, id, p.Items); err != nil {
+		return err
+	}
+	saved, err := memoPDSaveFiles(ctx, c, tx, id, claims.UserID, files)
+	if err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		erpIssueRemoveFiles(saved)
+		return err
+	}
+	for _, fp := range removedPaths {
+		if rel, err := uploadRelFromValue(fp); err == nil {
+			os.Remove(filepath.Join(uploadRoot(), filepath.FromSlash(rel)))
+		}
+	}
+	m, err := h.load(ctx, id, claims.UserID)
+	if err != nil {
+		return err
+	}
+	return c.JSON(fiber.Map{"success": true, "message": memoPDSavedMsg(newStatus), "data": m})
+}
+
+// List  GET /memo-pd?search=&status=&page=&limit=  — same visibility as Get (project scope + requester / approver).
+func (h *MemoPDHandler) List(c *fiber.Ctx) error { return h.list(c, false) }
+
+// ListApproval  GET /memo-pd/approval — the same list limited to documents assigned to the caller as approver (page 3.2).
+func (h *MemoPDHandler) ListApproval(c *fiber.Ctx) error { return h.list(c, true) }
+
+func (h *MemoPDHandler) list(c *fiber.Ctx, approvalOnly bool) error {
+	claims := middleware.GetClaims(c)
+	if claims == nil {
+		return fiber.NewError(fiber.StatusUnauthorized, "unauthorized")
+	}
+	page := c.QueryInt("page", 1)
+	if page < 1 {
+		page = 1
+	}
+	limit := c.QueryInt("limit", 20)
+	if limit < 1 || limit > 200 {
+		limit = 20
+	}
+	search := strings.TrimSpace(c.Query("search"))
+	status := strings.TrimSpace(c.Query("status"))
+	dateFrom := strings.TrimSpace(c.Query("date_from"))
+	dateTo := strings.TrimSpace(c.Query("date_to"))
+	if err := memoPDValidDate("วันที่เริ่มต้น", &dateFrom); err != nil && dateFrom != "" {
+		return err
+	}
+	if err := memoPDValidDate("วันที่สิ้นสุด", &dateTo); err != nil && dateTo != "" {
+		return err
+	}
+
+	where := ` WHERE ` + memoPDScopeSQL("$1::bigint") +
+		` AND ($2 = '' OR m.status = $2)` +
+		` AND ($3 = '' OR m.memo_pd_no ILIKE '%'||$3||'%' OR m.project_code ILIKE '%'||$3||'%' OR p.project_name ILIKE '%'||$3||'%')` +
+		` AND ($4 = '' OR m.created_at::date >= $4::date) AND ($5 = '' OR m.created_at::date <= $5::date)`
+	if approvalOnly {
+		where += ` AND m.approver_id = $1::bigint`
+	}
+	ctx := context.Background()
+	var total int
+	if err := h.db.QueryRow(ctx, `SELECT COUNT(*) FROM memo_pd m LEFT JOIN project p ON p.project_code = m.project_code`+where,
+		claims.UserID, status, search, dateFrom, dateTo).Scan(&total); err != nil {
+		return err
+	}
+	rows, err := h.db.Query(ctx, memoPDSelectSQL+where+` ORDER BY m.id DESC LIMIT $6 OFFSET $7`,
+		claims.UserID, status, search, dateFrom, dateTo, limit, (page-1)*limit)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	list := []memoPD{}
+	for rows.Next() {
+		var m memoPD
+		if err := rows.Scan(&m.ID, &m.MemoPDNo, &m.ProjectCode, &m.ProjectName, &m.JobCode, &m.DeliveryPlace,
+			&m.ReceivedDrawingDate, &m.NeedDate, &m.SiteDeliveryDate,
+			&m.RequestedBy, &m.RequestedByName, &m.ApproverID, &m.ApproverName, &m.Remark, &m.Status, &m.SubmittedAt, &m.CreatedAt, &m.ApprovedAt, &m.RejectReason); err != nil {
+			return err
+		}
+		m.flags(claims.UserID)
+		list = append(list, m)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	return c.JSON(fiber.Map{"success": true, "data": list, "total": total, "page": page, "limit": limit})
+}
+
+// Delete  DELETE /memo-pd/:id — requester only, DRAFT / PENDING_APPROVAL / REJECTED (items / attachments cascade; files removed from disk).
+func (h *MemoPDHandler) Delete(c *fiber.Ctx) error {
+	claims := middleware.GetClaims(c)
+	if claims == nil {
+		return fiber.NewError(fiber.StatusUnauthorized, "unauthorized")
+	}
+	id, err := strconv.ParseInt(c.Params("id"), 10, 64)
+	if err != nil {
+		return fiber.NewError(fiber.StatusBadRequest, "invalid id")
+	}
+	ctx := context.Background()
+	tx, err := h.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	var status string
+	var owner int64
+	if err := tx.QueryRow(ctx, `SELECT status, requested_by FROM memo_pd WHERE id = $1 FOR UPDATE`, id).Scan(&status, &owner); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fiber.NewError(fiber.StatusNotFound, "ไม่พบใบบันทึก Memo PD")
+		}
+		return err
+	}
+	if owner != claims.UserID {
+		return fiber.NewError(fiber.StatusForbidden, "ลบได้เฉพาะผู้จัดทำ")
+	}
+	if !memoPDEditable(status) {
+		return fiber.NewError(fiber.StatusConflict, "ลบไม่ได้: ใบบันทึกอนุมัติแล้วหรือถูกยกเลิก")
+	}
+	var paths []string
+	rows, err := tx.Query(ctx, `SELECT file_path FROM memo_pd_attachment WHERE memo_pd_id = $1`, id)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var fp string
+		if err := rows.Scan(&fp); err != nil {
+			rows.Close()
+			return err
+		}
+		paths = append(paths, fp)
+	}
+	rows.Close()
+	if _, err := tx.Exec(ctx, `DELETE FROM memo_pd WHERE id = $1`, id); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	for _, fp := range paths {
+		if rel, err := uploadRelFromValue(fp); err == nil {
+			os.Remove(filepath.Join(uploadRoot(), filepath.FromSlash(rel)))
+		}
+	}
+	return c.JSON(fiber.Map{"success": true, "message": "ลบใบบันทึก Memo PD เรียบร้อย"})
+}
+
+// Approve  PUT /memo-pd/:id/approve — the assigned approver only, PENDING_APPROVAL only.
+// Body: {"items":[{"id":<item id>,"dept_code":"..."}]} — แผนกที่รับผิดชอบ is chosen here and every METAL item must have a valid one.
+func (h *MemoPDHandler) Approve(c *fiber.Ctx) error {
+	claims := middleware.GetClaims(c)
+	if claims == nil {
+		return fiber.NewError(fiber.StatusUnauthorized, "unauthorized")
+	}
+	id, err := strconv.ParseInt(c.Params("id"), 10, 64)
+	if err != nil {
+		return fiber.NewError(fiber.StatusBadRequest, "invalid id")
+	}
+	var body struct {
+		Items []struct {
+			ID       int64   `json:"id"`
+			DeptCode *string `json:"dept_code"`
+		} `json:"items"`
+	}
+	if len(c.Body()) > 0 {
+		if err := c.BodyParser(&body); err != nil {
+			return fiber.NewError(fiber.StatusBadRequest, "ข้อมูลไม่ถูกต้อง")
+		}
+	}
+	ctx := context.Background()
+	tx, err := h.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if err := memoPDLockForDecision(ctx, tx, id, claims.UserID); err != nil {
+		return err
+	}
+	for _, it := range body.Items {
+		dc := trimPtr(it.DeptCode)
+		if dc != nil && !memoPDWorkGroups[*dc] {
+			return fiber.NewError(fiber.StatusBadRequest, "แผนกที่รับผิดชอบไม่ถูกต้อง")
+		}
+		if _, err := tx.Exec(ctx, `UPDATE memo_pd_item SET dept_code = $1 WHERE id = $2 AND memo_pd_id = $3 AND item_type = 'METAL'`, dc, it.ID, id); err != nil {
+			return err
+		}
+	}
+	var missing int
+	if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM memo_pd_item WHERE memo_pd_id = $1 AND item_type = 'METAL' AND dept_code IS NULL`, id).Scan(&missing); err != nil {
+		return err
+	}
+	if missing > 0 {
+		return fiber.NewError(fiber.StatusBadRequest, fmt.Sprintf("กรุณาเลือกแผนกที่รับผิดชอบให้ครบทุกรายการ Metal (ยังขาด %d รายการ)", missing))
+	}
+	if _, err := tx.Exec(ctx, `UPDATE memo_pd SET status='APPROVED', approved_at=now(), approved_by=$2, reject_reason=NULL, updated_at=now(), updated_by=$2 WHERE id=$1`, id, claims.UserID); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	m, err := h.load(ctx, id, claims.UserID)
+	if err != nil {
+		return err
+	}
+	return c.JSON(fiber.Map{"success": true, "message": "อนุมัติใบบันทึก Memo PD เรียบร้อย", "data": m})
+}
+
+// Reject  PUT /memo-pd/:id/reject {"reason": "..."} — the assigned approver only; the reason is required.
+func (h *MemoPDHandler) Reject(c *fiber.Ctx) error {
+	claims := middleware.GetClaims(c)
+	if claims == nil {
+		return fiber.NewError(fiber.StatusUnauthorized, "unauthorized")
+	}
+	id, err := strconv.ParseInt(c.Params("id"), 10, 64)
+	if err != nil {
+		return fiber.NewError(fiber.StatusBadRequest, "invalid id")
+	}
+	var body struct {
+		Reason string `json:"reason"`
+	}
+	if err := c.BodyParser(&body); err != nil {
+		return fiber.NewError(fiber.StatusBadRequest, "ข้อมูลไม่ถูกต้อง")
+	}
+	reason := strings.TrimSpace(body.Reason)
+	if reason == "" {
+		return fiber.NewError(fiber.StatusBadRequest, "กรุณาระบุเหตุผลที่ไม่อนุมัติ")
+	}
+	if utf8.RuneCountInString(reason) > 500 {
+		return fiber.NewError(fiber.StatusBadRequest, "เหตุผลยาวเกิน 500 ตัวอักษร")
+	}
+	ctx := context.Background()
+	tx, err := h.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if err := memoPDLockForDecision(ctx, tx, id, claims.UserID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE memo_pd SET status='REJECTED', reject_reason=$3, approved_at=NULL, approved_by=NULL, updated_at=now(), updated_by=$2 WHERE id=$1`, id, claims.UserID, reason); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	m, err := h.load(ctx, id, claims.UserID)
+	if err != nil {
+		return err
+	}
+	return c.JSON(fiber.Map{"success": true, "message": "ไม่อนุมัติใบบันทึก Memo PD เรียบร้อย", "data": m})
+}
+
+// memoPDLockForDecision: row lock + "assigned approver, still PENDING_APPROVAL" check shared by Approve / Reject.
+func memoPDLockForDecision(ctx context.Context, tx pgx.Tx, id, userID int64) error {
+	var status string
+	var approver *int64
+	if err := tx.QueryRow(ctx, `SELECT status, approver_id FROM memo_pd WHERE id = $1 FOR UPDATE`, id).Scan(&status, &approver); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fiber.NewError(fiber.StatusNotFound, "ไม่พบใบบันทึก Memo PD")
+		}
+		return err
+	}
+	if approver == nil || *approver != userID {
+		return fiber.NewError(fiber.StatusForbidden, "อนุมัติได้เฉพาะผู้อนุมัติที่ถูกมอบหมาย")
+	}
+	if status != "PENDING_APPROVAL" {
+		return fiber.NewError(fiber.StatusConflict, "ใบบันทึกนี้ไม่ได้อยู่ในสถานะรออนุมัติ")
+	}
+	return nil
+}
+
+// IcRecord  PUT /memo-pd/:id/ic-record — block 3 of the items (A Qty ที่เบิกใช้, B Scrap Qty, scrap note), filled in by the
+// assigned approver after the goods are received. APPROVED documents only; METAL items only; can be saved again later.
+// Body: {"items":[{"id":<item id>,"used_qty":1,"scrap_qty":0,"scrap_note":"..."}]}
+func (h *MemoPDHandler) IcRecord(c *fiber.Ctx) error {
+	claims := middleware.GetClaims(c)
+	if claims == nil {
+		return fiber.NewError(fiber.StatusUnauthorized, "unauthorized")
+	}
+	id, err := strconv.ParseInt(c.Params("id"), 10, 64)
+	if err != nil {
+		return fiber.NewError(fiber.StatusBadRequest, "invalid id")
+	}
+	var body struct {
+		Items []struct {
+			ID        int64    `json:"id"`
+			UsedQty   *float64 `json:"used_qty"`
+			ScrapQty  *float64 `json:"scrap_qty"`
+			ScrapNote *string  `json:"scrap_note"`
+		} `json:"items"`
+	}
+	if err := c.BodyParser(&body); err != nil {
+		return fiber.NewError(fiber.StatusBadRequest, "ข้อมูลไม่ถูกต้อง")
+	}
+	if len(body.Items) == 0 {
+		return fiber.NewError(fiber.StatusBadRequest, "ไม่มีรายการให้บันทึก")
+	}
+	ctx := context.Background()
+	tx, err := h.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	var status string
+	var approver *int64
+	if err := tx.QueryRow(ctx, `SELECT status, approver_id FROM memo_pd WHERE id = $1 FOR UPDATE`, id).Scan(&status, &approver); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fiber.NewError(fiber.StatusNotFound, "ไม่พบใบบันทึก Memo PD")
+		}
+		return err
+	}
+	if approver == nil || *approver != claims.UserID {
+		return fiber.NewError(fiber.StatusForbidden, "บันทึกได้เฉพาะผู้อนุมัติของใบนี้")
+	}
+	if status != "APPROVED" {
+		return fiber.NewError(fiber.StatusConflict, "บันทึกได้เฉพาะใบบันทึกที่อนุมัติแล้ว")
+	}
+	for _, it := range body.Items {
+		for _, f := range []*float64{it.UsedQty, it.ScrapQty} {
+			if f != nil && (*f < 0 || memoPDBad(*f)) {
+				return fiber.NewError(fiber.StatusBadRequest, "จำนวนต้องไม่ติดลบ")
+			}
+		}
+		note := trimPtr(it.ScrapNote)
+		if note != nil && utf8.RuneCountInString(*note) > 500 {
+			return fiber.NewError(fiber.StatusBadRequest, "หมายเหตุ Scrap ยาวเกิน 500 ตัวอักษร")
+		}
+		if _, err := tx.Exec(ctx, `UPDATE memo_pd_item SET used_qty = $1, scrap_qty = $2, scrap_note = $3
+			WHERE id = $4 AND memo_pd_id = $5 AND item_type = 'METAL'`, it.UsedQty, it.ScrapQty, note, it.ID, id); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(ctx, `UPDATE memo_pd SET ic_recorded_at = now(), updated_at = now(), updated_by = $2 WHERE id = $1`, id, claims.UserID); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	m, err := h.load(ctx, id, claims.UserID)
+	if err != nil {
+		return err
+	}
+	return c.JSON(fiber.Map{"success": true, "message": "บันทึกข้อมูลการเบิกใช้เรียบร้อย", "data": m})
+}
+
+// ForPR  GET /memo-pd/for-pr?search=&project_code= — approved Memo PD the caller may attach to a new PR
+// (the "Production" tab of the Memo Reference panel on the PR page).
+// PRLines — GET /memo-pd/:id/pr-lines : the item lines of an APPROVED Memo PD, for the PR create page to import
+// (mat_code, name and unit come from the material master when the code exists there).
+func (h *MemoPDHandler) PRLines(c *fiber.Ctx) error {
+	claims := middleware.GetClaims(c)
+	if claims == nil {
+		return fiber.NewError(fiber.StatusUnauthorized, "unauthorized")
+	}
+	id, err := strconv.ParseInt(c.Params("id"), 10, 64)
+	if err != nil {
+		return fiber.NewError(fiber.StatusBadRequest, "invalid id")
+	}
+	rows, err := h.db.Query(context.Background(), `
+		SELECT i.id, i.line_no, i.item_type, COALESCE(i.mat_code,''), COALESCE(i.mat_name,''), i.qty::float8, COALESCE(i.unit,'')
+		  FROM memo_pd_item i
+		  JOIN memo_pd m ON m.id = i.memo_pd_id
+		 WHERE m.id = $2 AND m.status = 'APPROVED' AND `+memoPDScopeSQL("$1::bigint")+`
+		 ORDER BY i.line_no`, claims.UserID, id)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	type line struct {
+		ID       int64   `json:"id"`
+		LineNo   int     `json:"line_no"`
+		ItemType string  `json:"item_type"`
+		MatCode  string  `json:"mat_code"`
+		MatName  string  `json:"mat_name"`
+		Qty      float64 `json:"qty"`
+		Unit     string  `json:"unit"`
+	}
+	out := []line{}
+	for rows.Next() {
+		var l line
+		if err := rows.Scan(&l.ID, &l.LineNo, &l.ItemType, &l.MatCode, &l.MatName, &l.Qty, &l.Unit); err != nil {
+			return err
+		}
+		out = append(out, l)
+	}
+	return c.JSON(fiber.Map{"success": true, "data": out})
+}
+
+func (h *MemoPDHandler) ForPR(c *fiber.Ctx) error {
+	claims := middleware.GetClaims(c)
+	if claims == nil {
+		return fiber.NewError(fiber.StatusUnauthorized, "unauthorized")
+	}
+	project := strings.TrimSpace(c.Query("project_code"))
+	search := strings.TrimSpace(c.Query("search"))
+	rows, err := h.db.Query(context.Background(), `
+		SELECT m.id, m.memo_pd_no, m.project_code, p.project_name, m.job_code, m.created_at, m.remark,
+		       (SELECT COUNT(*) FROM memo_pd_item i WHERE i.memo_pd_id = m.id),
+		       (SELECT COALESCE(NULLIF(u.full_name, ''), u.username) FROM users u WHERE u.id = m.requested_by)
+		  FROM memo_pd m
+		  LEFT JOIN project p ON p.project_code = m.project_code
+		 WHERE m.status = 'APPROVED' AND ($2 = '' OR m.project_code = $2)
+		   AND ($3 = '' OR m.memo_pd_no ILIKE '%'||$3||'%' OR m.project_code ILIKE '%'||$3||'%' OR p.project_name ILIKE '%'||$3||'%')
+		   AND `+memoPDScopeSQL("$1::bigint")+`
+		 ORDER BY m.id DESC LIMIT 200`, claims.UserID, project, search)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	type opt struct {
+		ID          int64     `json:"id"`
+		MemoPDNo    string    `json:"memo_pd_no"`
+		ProjectCode string    `json:"project_code"`
+		ProjectName *string   `json:"project_name"`
+		JobCode     *string   `json:"job_code"`
+		CreatedAt   time.Time `json:"created_at"`
+		Remark      *string   `json:"remark"`
+		ItemCount   int       `json:"item_count"`
+		Requester   *string   `json:"requested_by_name"`
+	}
+	out := []opt{}
+	for rows.Next() {
+		var o opt
+		if err := rows.Scan(&o.ID, &o.MemoPDNo, &o.ProjectCode, &o.ProjectName, &o.JobCode, &o.CreatedAt, &o.Remark, &o.ItemCount, &o.Requester); err != nil {
+			return err
+		}
+		out = append(out, o)
+	}
+	return c.JSON(fiber.Map{"success": true, "data": out})
+}

@@ -315,7 +315,7 @@ func (h *MemoHandler) List(c *fiber.Ctx) error {
 	}
 	if !isMyApprovals { // Project-department users (not Board/admin): only memos of the projects they are responsible for / involved in
 		up := fmt.Sprintf("$%d", i)
-		where += " AND " + projectScopeSQL(up, "m.project_code", "")
+		where += " AND " + projectRelatedScopeSQL(up, "m.project_code")
 		args = append(args, claims.UserID)
 		i++
 	}
@@ -475,7 +475,7 @@ func (h *MemoHandler) GetByID(c *fiber.Ctx) error {
 // @Produce      json
 // @Param        body  body  models.CreateMemoRequest  true  "ข้อมูล Memo"
 // @Success      201   {object}  models.Memo
-// @Description  memo_no is generated server-side at save time (memo_number_counter, inside the create transaction, MEM-YYMM-NNNN); there is no reserve endpoint. Response data is the full memo including id and memo_no.
+// @Description  memo_no is generated server-side at save time (memo_number_counter, inside the create transaction, MEMPJYYMM-NNNN); there is no reserve endpoint. Response data is the full memo including id and memo_no.
 // @Router       /memo [post]
 func (h *MemoHandler) Create(c *fiber.Ctx) error {
 	var req models.CreateMemoRequest

@@ -155,10 +155,10 @@ func (h *PRApprovalHandler) List(c *fiber.Ctx) error {
 		if claims := middleware.GetClaims(c); claims != nil {
 			countArgs = append(countArgs, claims.UserID)
 			cp := fmt.Sprintf("$%d", len(countArgs))
-			scopeCount += " AND " + projectScopeSQL(cp, "pr.project_code", "pr.requested_by = "+cp)
+			scopeCount += " AND " + projectScopeCore(cp, "pr.project_code", "pr.requested_by = "+cp, false, false)
 			listArgs = append(listArgs, claims.UserID)
 			lp := fmt.Sprintf("$%d", len(listArgs))
-			scopeList += " AND " + projectScopeSQL(lp, "pr.project_code", "pr.requested_by = "+lp)
+			scopeList += " AND " + projectScopeCore(lp, "pr.project_code", "pr.requested_by = "+lp, false, false)
 		}
 	}
 

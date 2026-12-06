@@ -150,6 +150,16 @@ func Register(app *fiber.App, db *pgxpool.Pool, cfg *config.Config) {
 	projectOverview.Get("/", projectOverviewH.List) // money columns: Contract Budget / Pu / Ac / Status
 	projectOverview.Get("/search", projectOverviewH.Search)
 
+	// PM > 2.1 Material on Site (Material Delivery Tracking)
+	pmMat := handlers.NewPMMaterialOnSiteHandler(db)
+	pmMatG := api.Group("/pm/material-on-site", jwt)
+	pmMatG.Get("/pos", middleware.RequireMenuPermission(db, "MENU_PM_MATERIAL_ON_SITE", "read"), pmMat.POOptions)
+	pmMatG.Get("/pos/:poId/lines", middleware.RequireMenuPermission(db, "MENU_PM_MATERIAL_ON_SITE", "read"), pmMat.POLines)
+	pmMatG.Get("/", middleware.RequireMenuPermission(db, "MENU_PM_MATERIAL_ON_SITE", "read"), pmMat.List)
+	pmMatG.Post("/", middleware.RequireMenuPermission(db, "MENU_PM_MATERIAL_ON_SITE", "write"), pmMat.Create)
+	pmMatG.Put("/:id", middleware.RequireMenuPermission(db, "MENU_PM_MATERIAL_ON_SITE", "update"), pmMat.Update)
+	pmMatG.Delete("/:id", middleware.RequireMenuPermission(db, "MENU_PM_MATERIAL_ON_SITE", "delete"), pmMat.Delete)
+
 	// Inventory
 	inv := api.Group("/inventory")
 	inv.Get("/", inventoryH.ListInventory)
@@ -396,6 +406,21 @@ func Register(app *fiber.App, db *pgxpool.Pool, cfg *config.Config) {
 	repair.Post("/", middleware.RequireMenuPermission(db, "MENU_REPAIR_REQUEST", "write"), repairH.Create)
 	repair.Get("/:id", middleware.RequireMenuPermission(db, "MENU_REPAIR_REQUEST", "read"), repairH.Get)
 	repair.Put("/:id", middleware.RequireMenuPermission(db, "MENU_REPAIR_REQUEST", "write"), repairH.Update)
+
+	// Memo PD (Production) — Memo > 1.2 (migration 086). No list yet.
+	memoPDH := handlers.NewMemoPDHandler(db)
+	memoPD := api.Group("/memo-pd", jwt)
+	memoPD.Post("/", middleware.RequireMenuPermission(db, "MENU_MEMO_PD_CREATE", "write"), memoPDH.Create)
+	memoPD.Get("/", middleware.RequireMenuPermission(db, "MENU_MEMO_PD_LIST", "read"), memoPDH.List)
+	memoPD.Get("/for-pr", middleware.RequireMenuPermission(db, "MENU_PR_CREATE", "write"), memoPDH.ForPR)
+	memoPD.Get("/:id/pr-lines", middleware.RequireMenuPermission(db, "MENU_PR_CREATE", "write"), memoPDH.PRLines)
+	memoPD.Get("/approval", middleware.RequireMenuPermission(db, "MENU_MEMO_PD_APPROVAL", "read"), memoPDH.ListApproval)
+	memoPD.Get("/:id", memoPDH.Get) // read right of 1.2 / 2.2 / 3.2 is checked inside the handler
+	memoPD.Put("/:id/approve", middleware.RequireMenuPermission(db, "MENU_MEMO_PD_APPROVAL", "write"), memoPDH.Approve)
+	memoPD.Put("/:id/ic-record", middleware.RequireMenuPermission(db, "MENU_MEMO_PD_APPROVAL", "write"), memoPDH.IcRecord)
+	memoPD.Put("/:id/reject", middleware.RequireMenuPermission(db, "MENU_MEMO_PD_APPROVAL", "write"), memoPDH.Reject)
+	memoPD.Put("/:id", middleware.RequireMenuPermission(db, "MENU_MEMO_PD_CREATE", "write"), memoPDH.Update)
+	memoPD.Delete("/:id", middleware.RequireMenuPermission(db, "MENU_MEMO_PD_LIST", "delete"), memoPDH.Delete)
 
 	// Asset register — IC > คลัง > คลัง Asset (migration 074). Static paths before /:id.
 	assetH := handlers.NewAssetHandler(db)

@@ -992,6 +992,7 @@ type CreatePRRequest struct {
 	ProjectCode   *string                `json:"project_code,omitempty"`
 	DeptCode      *string                `json:"dept_code,omitempty" db:"dept_code"`
 	MemoID        *int64                 `json:"memo_id,omitempty"`
+	MemoPDID      *int64                 `json:"memo_pd_id,omitempty"` // an approved Memo PD this PR is opened against (create only)
 	OrderType     string                 `json:"order_type,omitempty"`         // "stock" | "cost" — defaults to "stock"
 	PRType        string                 `json:"pr_type,omitempty"`            // "PO_WO" | "PO_ONLY" | "WO_ONLY" — defaults to "PO_WO"
 	JobCode       string                 `json:"job_code" validate:"required"` // required — one of the 12 fixed job type codes, see handlers.JobTypes

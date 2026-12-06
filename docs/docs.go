@@ -9862,7 +9862,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "รองรับ delivery_location (สถานที่ส่งของ), site_delivery_date (กำหนดส่งของหน้างาน), responsible_factory (โรงงานที่รับผิดชอบ) เป็น field เสริมคู่กับ department\nmemo_no is generated server-side at save time (memo_number_counter, inside the create transaction, MEM-YYMM-NNNN); there is no reserve endpoint. Response data is the full memo including id and memo_no.",
+                "description": "รองรับ delivery_location (สถานที่ส่งของ), site_delivery_date (กำหนดส่งของหน้างาน), responsible_factory (โรงงานที่รับผิดชอบ) เป็น field เสริมคู่กับ department\nmemo_no is generated server-side at save time (memo_number_counter, inside the create transaction, MEMPJYYMM-NNNN); there is no reserve endpoint. Response data is the full memo including id and memo_no.",
                 "consumes": [
                     "application/json"
                 ],
@@ -19585,6 +19585,10 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "memo_id": {
+                    "type": "integer"
+                },
+                "memo_pd_id": {
+                    "description": "an approved Memo PD this PR is opened against (create only)",
                     "type": "integer"
                 },
                 "order_type": {
