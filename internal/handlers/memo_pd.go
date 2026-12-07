@@ -26,7 +26,7 @@ import (
 // Status: DRAFT -> PENDING_APPROVAL (รออนุมัติ) -> APPROVED | REJECTED. The approver picked on the form is stored; the approval flow is not wired yet.
 // Items: METAL needs the Net Bom / Scrap block (2) when submitted; the IC block (3: A, B, scrap note) is recorded only after
 // the goods are received; SUPPORT_FITTING carries neither.
-// scrap_pct = (scrap_qty_plan - net_bom) / net_bom * 100 is always computed here, never trusted from the client.
+// scrap_pct = (full_weight - net_bom) / net_bom * 100 (full_weight = น้ำหนักเต็ม, migrations 097, 098) is always computed here, never trusted from the client.
 // Only the requester edits, while DRAFT / PENDING_APPROVAL / REJECTED. Visibility = the usual project rule plus requester / approver.
 type MemoPDHandler struct{ db *pgxpool.Pool }
 
@@ -57,6 +57,8 @@ type memoPDItem struct {
 	NetBom       *float64 `json:"net_bom"`
 	NetBomUnit   *string  `json:"net_bom_unit"`
 	ScrapQtyPlan *float64 `json:"scrap_qty_plan"`
+	FullWeight   *float64 `json:"full_weight"`
+	FullWeightUnit *string `json:"full_weight_unit"`
 	ScrapPct     *float64 `json:"scrap_pct"`
 	DeptCode     *string  `json:"dept_code"`
 	UsedQty      *float64 `json:"used_qty"`
@@ -142,7 +144,7 @@ func (h *MemoPDHandler) load(ctx context.Context, id, userID int64) (*memoPD, er
 	m.Items = []memoPDItem{}
 	rows, err := h.db.Query(ctx, `
 		SELECT id, line_no, item_type, mat_code, mat_name, qty::float8, unit, net_bom::float8, net_bom_unit,
-		       scrap_qty_plan::float8, scrap_pct::float8, dept_code, used_qty::float8, scrap_qty::float8, scrap_note
+		       scrap_qty_plan::float8, scrap_pct::float8, dept_code, used_qty::float8, scrap_qty::float8, scrap_note, full_weight::float8, full_weight_unit
 		FROM memo_pd_item WHERE memo_pd_id = $1 ORDER BY line_no`, id)
 	if err != nil {
 		return nil, err
@@ -150,7 +152,7 @@ func (h *MemoPDHandler) load(ctx context.Context, id, userID int64) (*memoPD, er
 	for rows.Next() {
 		var it memoPDItem
 		if err := rows.Scan(&it.ID, &it.LineNo, &it.ItemType, &it.MatCode, &it.MatName, &it.Qty, &it.Unit, &it.NetBom, &it.NetBomUnit,
-			&it.ScrapQtyPlan, &it.ScrapPct, &it.DeptCode, &it.UsedQty, &it.ScrapQty, &it.ScrapNote); err != nil {
+			&it.ScrapQtyPlan, &it.ScrapPct, &it.DeptCode, &it.UsedQty, &it.ScrapQty, &it.ScrapNote, &it.FullWeight, &it.FullWeightUnit); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -332,6 +334,7 @@ func (it *memoPDItem) normalise(lineNo int, submit bool) error {
 
 	if it.ItemType == "SUPPORT_FITTING" { // blocks 2 and 3 are not used
 		it.NetBom, it.NetBomUnit, it.ScrapQtyPlan, it.ScrapPct = nil, nil, nil, nil
+		it.FullWeight, it.FullWeightUnit = nil, nil
 		it.DeptCode, it.UsedQty, it.ScrapQty, it.ScrapNote = nil, nil, nil, nil
 		return nil
 	}
@@ -342,7 +345,7 @@ func (it *memoPDItem) normalise(lineNo int, submit bool) error {
 	// แผนกที่รับผิดชอบ is set at approval time only: whatever a create/update sends for it is ignored.
 	it.DeptCode = nil
 	it.NetBomUnit = trimPtr(it.NetBomUnit)
-	for _, f := range []*float64{it.NetBom, it.ScrapQtyPlan, it.UsedQty, it.ScrapQty} {
+	for _, f := range []*float64{it.NetBom, it.ScrapQtyPlan, it.FullWeight, it.UsedQty, it.ScrapQty} {
 		if f != nil && (*f < 0 || memoPDBad(*f)) {
 			return bad("ตัวเลขในส่วน Net Bom / Scrap ต้องไม่ติดลบ")
 		}
@@ -350,10 +353,14 @@ func (it *memoPDItem) normalise(lineNo int, submit bool) error {
 	if it.NetBomUnit != nil && *it.NetBomUnit != "kg" && *it.NetBomUnit != "m" {
 		return bad("หน่วย Net Bom ต้องเป็น kg หรือ m")
 	}
-	// scrap_pct (5) = (7 - 3) / 3 x 100, only when both are present and Net Bom > 0
+	it.FullWeightUnit = trimPtr(it.FullWeightUnit)
+	if it.FullWeightUnit != nil && *it.FullWeightUnit != "kg" && *it.FullWeightUnit != "m" {
+		return bad("หน่วยน้ำหนักเต็มต้องเป็น kg หรือ m")
+	}
+	// scrap_pct = (full_weight - net_bom) / net_bom x 100, only when both are present and Net Bom > 0
 	it.ScrapPct = nil
-	if it.NetBom != nil && it.ScrapQtyPlan != nil && *it.NetBom > 0 {
-		v := math.Round(((*it.ScrapQtyPlan-*it.NetBom) / *it.NetBom * 100)*10000) / 10000
+	if it.NetBom != nil && it.FullWeight != nil && *it.NetBom > 0 {
+		v := math.Round(((*it.FullWeight-*it.NetBom) / *it.NetBom * 100)*10000) / 10000
 		it.ScrapPct = &v
 	}
 	// METAL: block 2 is required on submit (block 3 is not: it is recorded after the goods are received).
@@ -366,6 +373,10 @@ func (it *memoPDItem) normalise(lineNo int, submit bool) error {
 			return bad("Metal: กรุณาเลือกหน่วย Net Bom")
 		case it.ScrapQtyPlan == nil:
 			return bad("Metal: กรุณาระบุ Scrap Qty.")
+		case it.FullWeight == nil:
+			return bad("Metal: กรุณาระบุน้ำหนักเต็ม")
+		case it.FullWeightUnit == nil:
+			return bad("Metal: กรุณาเลือกหน่วยน้ำหนักเต็ม")
 		}
 	}
 	return nil
@@ -412,10 +423,10 @@ func (h *MemoPDHandler) writeItems(ctx context.Context, tx pgx.Tx, id int64, ite
 	for _, it := range items {
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO memo_pd_item (memo_pd_id, line_no, item_type, mat_code, mat_name, qty, unit, net_bom, net_bom_unit,
-			                          scrap_qty_plan, scrap_pct, dept_code, used_qty, scrap_qty, scrap_note)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+			                          scrap_qty_plan, scrap_pct, dept_code, used_qty, scrap_qty, scrap_note, full_weight, full_weight_unit)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
 			id, it.LineNo, it.ItemType, it.MatCode, it.MatName, it.Qty, it.Unit, it.NetBom, it.NetBomUnit,
-			it.ScrapQtyPlan, it.ScrapPct, it.DeptCode, it.UsedQty, it.ScrapQty, it.ScrapNote); err != nil {
+			it.ScrapQtyPlan, it.ScrapPct, it.DeptCode, it.UsedQty, it.ScrapQty, it.ScrapNote, it.FullWeight, it.FullWeightUnit); err != nil {
 			return err
 		}
 	}
