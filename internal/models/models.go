@@ -2368,6 +2368,7 @@ type PettyCashListFilter struct {
 	DateTo      string `query:"date_to"`
 	// PaymentStatus: PAID = fully paid; UNPAID = not fully paid yet (UNPAID or PARTIAL). Empty = all.
 	PaymentStatus string `query:"payment_status"`
+	NotCovered    bool   `query:"not_covered"` // true = leave out documents already printed on a cover page
 	Page          int    `query:"page"`
 	PageSize      int    `query:"page_size"`
 }

@@ -257,6 +257,8 @@ func Register(app *fiber.App, db *pgxpool.Pool, cfg *config.Config) {
 	pc := api.Group("/petty-cash", jwt)
 	pc.Get("/line-options", pettyCashH.LineOptions) // static — must stay before /:id
 	pc.Get("/pending-approval", pettyCashH.PendingApproval) // static - must stay before /:id
+	pc.Get("/covers", middleware.RequireMenuPermission(db, "MENU_PETTY_CASH_ADVANCE_CREATE", "read"), pettyCashH.ListCovers) // static - before /:id
+	pc.Post("/covers", middleware.RequireMenuPermission(db, "MENU_PETTY_CASH_ADVANCE_CREATE", "read"), pettyCashH.CreateCover)
 	pc.Get("/", pettyCashH.List)
 	pc.Post("/", pettyCashH.Create)
 	pc.Get("/:id/attachments", pettyCashH.ListAttachments)

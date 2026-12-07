@@ -10518,6 +10518,67 @@ const docTemplate = `{
                 }
             }
         },
+        "/petty-cash/covers": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "tags": [
+                    "Petty Cash"
+                ],
+                "summary": "List printed petty cash cover pages (newest first)",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "cover has a document of this project",
+                        "name": "project_code",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "printed date from (YYYY-MM-DD, Bangkok)",
+                        "name": "date_from",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "printed date to",
+                        "name": "date_to",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/fiber.Map"
+                        }
+                    }
+                }
+            },
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Stores the printed snapshot (data) and marks pc_ids as printed. Every document must be APPROVED and not already on another cover (409).",
+                "tags": [
+                    "Petty Cash"
+                ],
+                "summary": "Record a printed petty cash cover page",
+                "responses": {
+                    "201": {
+                        "description": "Created",
+                        "schema": {
+                            "$ref": "#/definitions/fiber.Map"
+                        }
+                    }
+                }
+            }
+        },
         "/petty-cash/line-options": {
             "get": {
                 "security": [

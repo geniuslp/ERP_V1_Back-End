@@ -10967,6 +10967,44 @@ paths:
       summary: Submit for approval (DRAFT/REJECTED → PENDING_APPROVAL)
       tags:
       - Petty Cash
+  /petty-cash/covers:
+    get:
+      parameters:
+      - description: cover has a document of this project
+        in: query
+        name: project_code
+        type: string
+      - description: printed date from (YYYY-MM-DD, Bangkok)
+        in: query
+        name: date_from
+        type: string
+      - description: printed date to
+        in: query
+        name: date_to
+        type: string
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/fiber.Map'
+      security:
+      - BearerAuth: []
+      summary: List printed petty cash cover pages (newest first)
+      tags:
+      - Petty Cash
+    post:
+      description: Stores the printed snapshot (data) and marks pc_ids as printed.
+        Every document must be APPROVED and not already on another cover (409).
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/fiber.Map'
+      security:
+      - BearerAuth: []
+      summary: Record a printed petty cash cover page
+      tags:
+      - Petty Cash
   /petty-cash/line-options:
     get:
       description: tax_forms (ภ.ง.ด.3 / ภ.ง.ด.53), active wht_income_types ordered
