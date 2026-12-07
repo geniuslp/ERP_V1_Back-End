@@ -1093,6 +1093,11 @@ func (h *POHandler) resolvePOAutoFields(
 		return reqProjectCode, requestedBy, stockWarehouseCode, nil, nil, orderType, nil
 	}
 
+	// A cost PO may be opened without a PR, but it must name the project: IC receives it into that project.
+	if orderType == "cost" && (reqProjectCode == nil || strings.TrimSpace(*reqProjectCode) == "") {
+		return nil, nil, nil, nil, nil, "", fiber.NewError(fiber.StatusBadRequest, "กรุณาเลือกโครงการ (จำเป็นสำหรับประเภทการสั่งซื้อโครงการ)")
+	}
+
 	if reqProjectCode != nil && strings.TrimSpace(*reqProjectCode) != "" {
 		var exists bool
 		if err := h.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM project WHERE project_code=$1)`, *reqProjectCode).Scan(&exists); err != nil {
@@ -1261,10 +1266,6 @@ func (h *POHandler) Create(c *fiber.Ctx) error {
 	if err := validateOrderType(req.OrderType); err != nil {
 		return err
 	}
-	if req.OrderType == "cost" && (req.PRID == nil || *req.PRID == 0) {
-		return fiber.NewError(fiber.StatusBadRequest, "pr_id is required when order_type is 'cost'")
-	}
-
 	ctx := context.Background()
 
 	// Note: a PR may be linked to more than one active PO — split ordering lets a single
@@ -1855,10 +1856,6 @@ func (h *POHandler) Update(c *fiber.Ctx) error {
 	if err := validateOrderType(orderType); err != nil {
 		return err
 	}
-	if orderType == "cost" && (req.PRID == nil || *req.PRID == 0) {
-		return fiber.NewError(fiber.StatusBadRequest, "pr_id is required when order_type is 'cost'")
-	}
-
 	projectCode, requestedBy, warehouseCode, prJobCode, prLineCostSubgroup, effectiveOrderType, err := h.resolvePOAutoFields(ctx, req.PRID, orderType, req.ProjectCode, req.RequestedBy, req.WarehouseCode, req.Lines)
 	if err != nil {
 		return err
