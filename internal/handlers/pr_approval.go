@@ -196,6 +196,8 @@ func (h *PRApprovalHandler) List(c *fiber.Ctx) error {
 		HasActivePOLink    bool       `json:"has_active_po_link"`
 		LinkedPOs          []LinkedPO `json:"linked_pos"`
 		HasRemaining       bool       `json:"has_remaining"`
+		MemoPDID           *int64     `json:"memo_pd_id,omitempty"` // PR opened from a Memo PD (Production)
+		MemoPDNo           *string    `json:"memo_pd_no,omitempty"`
 	}
 
 	// po_conversion_status is computed per PR from an aggregate over purchase_request_line,
@@ -233,7 +235,8 @@ SELECT pr.id AS pr_id, pr.pr_no, pr.status,
        END AS po_conversion_status,
        (ap.pr_id IS NOT NULL) AS has_active_po_link,
        COALESCE(ap.linked_pos, '[]'::jsonb) AS linked_pos,
-       (`+sqlPRHasOrderableLine+` AND `+sqlPRNotUsedByWO+`) AS has_remaining
+       (`+sqlPRHasOrderableLine+` AND `+sqlPRNotUsedByWO+`) AS has_remaining,
+       pr.memo_pd_id, (SELECT mp.memo_pd_no FROM memo_pd mp WHERE mp.id = pr.memo_pd_id) AS memo_pd_no
 FROM purchase_request pr
 LEFT JOIN users u1 ON u1.id = pr.requested_by
 LEFT JOIN users au ON au.id = pr.approver_id
@@ -261,7 +264,7 @@ LIMIT $2 OFFSET $3`,
 		rows.Scan(&item.ID, &item.PRNo, &item.Status, &item.RequestedBy, &item.ApproverID, &item.ApproverName, &item.RejectReason,
 			&item.LocationText, &item.ProjectCode, &item.DeptCode, &item.Remarks, &item.PRDate, &item.PRType, &item.OrderType, &item.JobCode,
 			&item.JobName, &item.ProjectName, &item.DeptName, &item.MemoID, &item.MemoNo, &item.RequiredDate, &item.CreatedAt,
-			&item.PoConversionStatus, &item.HasActivePOLink, &linkedJSON, &item.HasRemaining)
+			&item.PoConversionStatus, &item.HasActivePOLink, &linkedJSON, &item.HasRemaining, &item.MemoPDID, &item.MemoPDNo)
 		item.LinkedPOs = []LinkedPO{}
 		if len(linkedJSON) > 0 {
 			_ = json.Unmarshal(linkedJSON, &item.LinkedPOs)

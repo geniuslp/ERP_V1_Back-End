@@ -615,6 +615,12 @@ func (h *MasterHandler) GetAllMaterial(c *fiber.Ctx) error {
 	args := []interface{}{}
 	idx := 1
 
+	// purchased=true (purchase history report): only materials that were ordered, closed ones included
+	if c.QueryBool("purchased", false) {
+		conditions[0] = poPurchasedMaterialSQL(c, &args)
+		idx = len(args) + 1
+	}
+
 	if q != "" {
 		conditions = append(conditions, fmt.Sprintf(
 			`(mc.mat_code ILIKE '%%'||$%[1]d||'%%' OR mn.mat_name ILIKE '%%'||$%[1]d||'%%' OR ss.spec_description ILIKE '%%'||$%[1]d||'%%' OR b.brand_name ILIKE '%%'||$%[1]d||'%%')`,
@@ -2042,7 +2048,7 @@ func (h *MasterHandler) BulkCreateMaterial(c *fiber.Ctx) error {
 		LEFT JOIN spec_size ss ON ss.id = mc.spec_id
 		LEFT JOIN unit     u   ON u.id  = mc.unit_id
 		WHERE mc.mat_code = ANY($1::text[])
-		ON CONFLICT (mat_code) DO UPDATE
+		ON CONFLICT (mat_code, warehouse_code) DO UPDATE
 		SET description = EXCLUDED.description
 		WHERE stock_item.description IS NULL`,
 		matCodes,

@@ -11183,7 +11183,7 @@
                         "BearerAuth": []
                     }
                 ],
-                "description": "Each group = one PO (supplier + PO number) with ALL its lines (any PO / line status) and the PO subtotal\n(before VAT); grand_total = sum of the subtotals. project_code is required.\nFilters: project_code, job_code (the line's job), supplier_id, date_from / date_to (po_date, YYYY-MM-DD).",
+                "description": "Each group = one PO (supplier + PO number) with ALL its lines (any PO / line status) and the PO subtotal\n(before VAT); grand_total = sum of the subtotals. Every filter is optional (nothing set = everything).\nFilters: project_code, job_code (the line's job), supplier_id, mat_code, date_from / date_to (po_date, YYYY-MM-DD).\nmat_code keeps only that material's lines (work orders have no material, so they drop out).",
                 "produces": [
                     "application/json"
                 ],
@@ -15852,7 +15852,7 @@
                         "BearerAuth": []
                     }
                 ],
-                "description": "multipart: file (stock items template), mode = update|add, warehouse_code. Returns every row with the current and resulting quantity and a status (ok, code_not_found, other_warehouse, invalid_qty, duplicate), plus a summary. can_apply is true only when every row is ok.",
+                "description": "multipart: file (stock items template), mode = update|add, warehouse_code. Returns every row with the current and resulting quantity and a status (ok, code_not_found, invalid_qty, duplicate), plus a summary. can_apply is true only when every row is ok.",
                 "consumes": [
                     "multipart/form-data"
                 ],
@@ -18689,6 +18689,10 @@
                     "items": {
                         "type": "string"
                     }
+                },
+                "project_code": {
+                    "description": "picks the warehouse whose quantity is returned",
+                    "type": "string"
                 }
             }
         },

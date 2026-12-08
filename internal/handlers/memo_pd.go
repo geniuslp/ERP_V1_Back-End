@@ -26,7 +26,8 @@ import (
 // Status: DRAFT -> PENDING_APPROVAL (รออนุมัติ) -> APPROVED | REJECTED. The approver picked on the form is stored; the approval flow is not wired yet.
 // Items: METAL needs the Net Bom / Scrap block (2) when submitted; the IC block (3: A, B, scrap note) is recorded only after
 // the goods are received; SUPPORT_FITTING carries neither.
-// scrap_pct = (full_weight - net_bom) / net_bom * 100 (full_weight = น้ำหนักเต็ม, migrations 097, 098) is always computed here, never trusted from the client.
+// scrap_pct = (full_weight - net_bom) / net_bom * 100 (full_weight = น้ำหนักเต็ม, migrations 097, 098) is always computed here,
+// never trusted from the client. scrap_qty_plan (Scrap Qty., unit: migration 100) may be typed; when omitted it is full_weight - net_bom.
 // Only the requester edits, while DRAFT / PENDING_APPROVAL / REJECTED. Visibility = the usual project rule plus requester / approver.
 type MemoPDHandler struct{ db *pgxpool.Pool }
 
@@ -57,6 +58,7 @@ type memoPDItem struct {
 	NetBom       *float64 `json:"net_bom"`
 	NetBomUnit   *string  `json:"net_bom_unit"`
 	ScrapQtyPlan *float64 `json:"scrap_qty_plan"`
+	ScrapQtyPlanUnit *string `json:"scrap_qty_plan_unit"`
 	FullWeight   *float64 `json:"full_weight"`
 	FullWeightUnit *string `json:"full_weight_unit"`
 	ScrapPct     *float64 `json:"scrap_pct"`
@@ -64,6 +66,9 @@ type memoPDItem struct {
 	UsedQty      *float64 `json:"used_qty"`
 	ScrapQty     *float64 `json:"scrap_qty"`
 	ScrapNote    *string  `json:"scrap_note"`
+	UsedQtyUnit  *string  `json:"used_qty_unit"`  // kg | m, written by IcRecord only (migration 101)
+	ScrapQtyUnit *string  `json:"scrap_qty_unit"` // kg | m, written by IcRecord only (migration 101)
+	ScrapActualUnit *string `json:"scrap_actual_unit"` // unit picked next to % Scrap จริง (migration 101)
 }
 
 type memoPDAttachment struct {
@@ -96,9 +101,11 @@ type memoPD struct {
 	ApprovedAt          *time.Time         `json:"approved_at"`
 	RejectReason        *string            `json:"reject_reason"`
 	CanApprove          bool               `json:"can_approve"`
-	CanFillIC           bool               `json:"can_fill_ic"` // approver, APPROVED: may record block 3 (Qty ที่เบิกใช้ / Scrap Qty)
+	CanFillIC           bool               `json:"can_fill_ic"` // approver, APPROVED, goods received: may record block 3
 	ICNotified          bool               `json:"ic_notified"`  // every PO of this Memo PD was received and the approver was told
 	CanEdit             bool               `json:"can_edit"`
+	RequestedByUsername *string            `json:"requested_by_username"` // login ID: the signature on the prints
+	ApproverUsername    *string            `json:"approver_username"`
 	Items               []memoPDItem       `json:"items,omitempty"`
 	Attachments         []memoPDAttachment `json:"attachments,omitempty"`
 }
@@ -107,7 +114,8 @@ const memoPDSelectSQL = `
 	SELECT m.id, m.memo_pd_no, m.project_code, p.project_name, m.job_code, m.delivery_place,
 	       m.received_drawing_date::text, m.need_date::text, m.site_delivery_date::text,
 	       m.requested_by, COALESCE(NULLIF(u.full_name, ''), u.username), m.approver_id,
-	       COALESCE(NULLIF(au.full_name, ''), au.username), m.remark, m.status, m.submitted_at, m.created_at, m.approved_at, m.reject_reason
+	       COALESCE(NULLIF(au.full_name, ''), au.username), m.remark, m.status, m.submitted_at, m.created_at, m.approved_at, m.reject_reason,
+	       u.username, au.username
 	FROM memo_pd m
 	LEFT JOIN project p ON p.project_code = m.project_code
 	LEFT JOIN users u ON u.id = m.requested_by
@@ -129,12 +137,23 @@ func (m *memoPD) flags(userID int64) {
 	m.CanFillIC = m.Status == "APPROVED" && m.ApproverID != nil && *m.ApproverID == userID
 }
 
+// memoPDGoodsReceivedSQL ($1 = memo_pd.id): the goods of a Memo PD are in, so block 3 may be recorded. It has at least one
+// PR, every such PR is approved with nothing left to order (covered by stock and/or PO), and every PO of those PRs is RECEIVED.
+const memoPDGoodsReceivedSQL = `
+	SELECT EXISTS (SELECT 1 FROM purchase_request pr
+	                WHERE pr.memo_pd_id = $1 AND pr.deleted_at IS NULL AND pr.status NOT IN ('CANCELLED','REJECTED'))
+	   AND NOT EXISTS (SELECT 1 FROM purchase_request pr
+	                    WHERE pr.memo_pd_id = $1 AND pr.deleted_at IS NULL AND pr.status NOT IN ('CANCELLED','REJECTED')
+	                      AND (pr.status IN ('DRAFT','PENDING_APPROVAL') OR ` + sqlPRHasOrderableLine + `))
+	   AND NOT EXISTS (SELECT 1 FROM fn_memo_pd_po_ids($1) x JOIN purchase_order po ON po.id = x.po_id
+	                    WHERE po.status_receive IS DISTINCT FROM 'RECEIVED')`
+
 func (h *MemoPDHandler) load(ctx context.Context, id, userID int64) (*memoPD, error) {
 	var m memoPD
 	err := h.db.QueryRow(ctx, memoPDSelectSQL+` WHERE m.id = $1 AND `+memoPDScopeSQL("$2::bigint"), id, userID).Scan(
 		&m.ID, &m.MemoPDNo, &m.ProjectCode, &m.ProjectName, &m.JobCode, &m.DeliveryPlace,
 		&m.ReceivedDrawingDate, &m.NeedDate, &m.SiteDeliveryDate,
-		&m.RequestedBy, &m.RequestedByName, &m.ApproverID, &m.ApproverName, &m.Remark, &m.Status, &m.SubmittedAt, &m.CreatedAt, &m.ApprovedAt, &m.RejectReason)
+		&m.RequestedBy, &m.RequestedByName, &m.ApproverID, &m.ApproverName, &m.Remark, &m.Status, &m.SubmittedAt, &m.CreatedAt, &m.ApprovedAt, &m.RejectReason, &m.RequestedByUsername, &m.ApproverUsername)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -144,7 +163,7 @@ func (h *MemoPDHandler) load(ctx context.Context, id, userID int64) (*memoPD, er
 	m.Items = []memoPDItem{}
 	rows, err := h.db.Query(ctx, `
 		SELECT id, line_no, item_type, mat_code, mat_name, qty::float8, unit, net_bom::float8, net_bom_unit,
-		       scrap_qty_plan::float8, scrap_pct::float8, dept_code, used_qty::float8, scrap_qty::float8, scrap_note, full_weight::float8, full_weight_unit
+		       scrap_qty_plan::float8, scrap_pct::float8, dept_code, used_qty::float8, scrap_qty::float8, scrap_note, full_weight::float8, full_weight_unit, scrap_qty_plan_unit, used_qty_unit, scrap_qty_unit, scrap_actual_unit
 		FROM memo_pd_item WHERE memo_pd_id = $1 ORDER BY line_no`, id)
 	if err != nil {
 		return nil, err
@@ -152,7 +171,7 @@ func (h *MemoPDHandler) load(ctx context.Context, id, userID int64) (*memoPD, er
 	for rows.Next() {
 		var it memoPDItem
 		if err := rows.Scan(&it.ID, &it.LineNo, &it.ItemType, &it.MatCode, &it.MatName, &it.Qty, &it.Unit, &it.NetBom, &it.NetBomUnit,
-			&it.ScrapQtyPlan, &it.ScrapPct, &it.DeptCode, &it.UsedQty, &it.ScrapQty, &it.ScrapNote, &it.FullWeight, &it.FullWeightUnit); err != nil {
+			&it.ScrapQtyPlan, &it.ScrapPct, &it.DeptCode, &it.UsedQty, &it.ScrapQty, &it.ScrapNote, &it.FullWeight, &it.FullWeightUnit, &it.ScrapQtyPlanUnit, &it.UsedQtyUnit, &it.ScrapQtyUnit, &it.ScrapActualUnit); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -178,6 +197,11 @@ func (h *MemoPDHandler) load(ctx context.Context, id, userID int64) (*memoPD, er
 	rows.Close()
 	_ = h.db.QueryRow(ctx, `SELECT ic_notified_at IS NOT NULL FROM memo_pd WHERE id = $1`, id).Scan(&m.ICNotified)
 	m.flags(userID)
+	if m.CanFillIC {
+		if err := h.db.QueryRow(ctx, memoPDGoodsReceivedSQL, id).Scan(&m.CanFillIC); err != nil {
+			return nil, err
+		}
+	}
 	return &m, nil
 }
 
@@ -305,7 +329,7 @@ func (p *memoPDPayload) validate() error {
 	return nil
 }
 
-// normalise trims one item, forces the SUPPORT_FITTING rule (no Net Bom / Scrap / IC data) and computes scrap_pct.
+// normalise trims one item, forces the SUPPORT_FITTING rule (no Net Bom / Scrap / IC data) and computes scrap_pct (and scrap_qty_plan when omitted).
 func (it *memoPDItem) normalise(lineNo int, submit bool) error {
 	it.LineNo = lineNo
 	it.MatCode, it.MatName, it.Unit = strings.TrimSpace(it.MatCode), strings.TrimSpace(it.MatName), strings.TrimSpace(it.Unit)
@@ -334,7 +358,7 @@ func (it *memoPDItem) normalise(lineNo int, submit bool) error {
 
 	if it.ItemType == "SUPPORT_FITTING" { // blocks 2 and 3 are not used
 		it.NetBom, it.NetBomUnit, it.ScrapQtyPlan, it.ScrapPct = nil, nil, nil, nil
-		it.FullWeight, it.FullWeightUnit = nil, nil
+		it.FullWeight, it.FullWeightUnit, it.ScrapQtyPlanUnit = nil, nil, nil
 		it.DeptCode, it.UsedQty, it.ScrapQty, it.ScrapNote = nil, nil, nil, nil
 		return nil
 	}
@@ -345,7 +369,7 @@ func (it *memoPDItem) normalise(lineNo int, submit bool) error {
 	// แผนกที่รับผิดชอบ is set at approval time only: whatever a create/update sends for it is ignored.
 	it.DeptCode = nil
 	it.NetBomUnit = trimPtr(it.NetBomUnit)
-	for _, f := range []*float64{it.NetBom, it.ScrapQtyPlan, it.FullWeight, it.UsedQty, it.ScrapQty} {
+	for _, f := range []*float64{it.NetBom, it.FullWeight, it.UsedQty, it.ScrapQty} {
 		if f != nil && (*f < 0 || memoPDBad(*f)) {
 			return bad("ตัวเลขในส่วน Net Bom / Scrap ต้องไม่ติดลบ")
 		}
@@ -357,11 +381,25 @@ func (it *memoPDItem) normalise(lineNo int, submit bool) error {
 	if it.FullWeightUnit != nil && *it.FullWeightUnit != "kg" && *it.FullWeightUnit != "m" {
 		return bad("หน่วยน้ำหนักเต็มต้องเป็น kg หรือ m")
 	}
-	// scrap_pct = (full_weight - net_bom) / net_bom x 100, only when both are present and Net Bom > 0
+	it.ScrapQtyPlanUnit = trimPtr(it.ScrapQtyPlanUnit)
+	if it.ScrapQtyPlanUnit != nil && *it.ScrapQtyPlanUnit != "kg" && *it.ScrapQtyPlanUnit != "m" {
+		return bad("หน่วย Scrap Qty. ต้องเป็น kg หรือ m")
+	}
+	// scrap_qty_plan may be negative (full_weight < net_bom), so it is not part of the "not negative" check above
+	if it.ScrapQtyPlan != nil && memoPDBad(*it.ScrapQtyPlan) {
+		return bad("Scrap Qty. ไม่ถูกต้อง")
+	}
+	// scrap_qty_plan defaults to full_weight - net_bom; scrap_pct = (full_weight - net_bom) / net_bom x 100 (Net Bom > 0)
 	it.ScrapPct = nil
-	if it.NetBom != nil && it.FullWeight != nil && *it.NetBom > 0 {
-		v := math.Round(((*it.FullWeight-*it.NetBom) / *it.NetBom * 100)*10000) / 10000
-		it.ScrapPct = &v
+	if it.NetBom != nil && it.FullWeight != nil {
+		q := math.Round((*it.FullWeight-*it.NetBom)*10000) / 10000
+		if it.ScrapQtyPlan == nil {
+			it.ScrapQtyPlan = &q
+		}
+		if *it.NetBom > 0 {
+			v := math.Round(q / *it.NetBom * 100 * 10000) / 10000
+			it.ScrapPct = &v
+		}
 	}
 	// METAL: block 2 is required on submit (block 3 is not: it is recorded after the goods are received).
 	// แผนกที่รับผิดชอบ (dept_code) is NOT checked here: it is validated when the document is approved (approval flow not wired yet).
@@ -371,12 +409,14 @@ func (it *memoPDItem) normalise(lineNo int, submit bool) error {
 			return bad("Metal: กรุณาระบุปริมาณตามแบบ Net Bom")
 		case it.NetBomUnit == nil:
 			return bad("Metal: กรุณาเลือกหน่วย Net Bom")
-		case it.ScrapQtyPlan == nil:
+		case it.ScrapQtyPlan == nil && it.FullWeight != nil:
 			return bad("Metal: กรุณาระบุ Scrap Qty.")
 		case it.FullWeight == nil:
 			return bad("Metal: กรุณาระบุน้ำหนักเต็ม")
 		case it.FullWeightUnit == nil:
 			return bad("Metal: กรุณาเลือกหน่วยน้ำหนักเต็ม")
+		case it.ScrapQtyPlanUnit == nil:
+			return bad("Metal: กรุณาเลือกหน่วย Scrap Qty.")
 		}
 	}
 	return nil
@@ -423,10 +463,10 @@ func (h *MemoPDHandler) writeItems(ctx context.Context, tx pgx.Tx, id int64, ite
 	for _, it := range items {
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO memo_pd_item (memo_pd_id, line_no, item_type, mat_code, mat_name, qty, unit, net_bom, net_bom_unit,
-			                          scrap_qty_plan, scrap_pct, dept_code, used_qty, scrap_qty, scrap_note, full_weight, full_weight_unit)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
+			                          scrap_qty_plan, scrap_pct, dept_code, used_qty, scrap_qty, scrap_note, full_weight, full_weight_unit, scrap_qty_plan_unit)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)`,
 			id, it.LineNo, it.ItemType, it.MatCode, it.MatName, it.Qty, it.Unit, it.NetBom, it.NetBomUnit,
-			it.ScrapQtyPlan, it.ScrapPct, it.DeptCode, it.UsedQty, it.ScrapQty, it.ScrapNote, it.FullWeight, it.FullWeightUnit); err != nil {
+			it.ScrapQtyPlan, it.ScrapPct, it.DeptCode, it.UsedQty, it.ScrapQty, it.ScrapNote, it.FullWeight, it.FullWeightUnit, it.ScrapQtyPlanUnit); err != nil {
 			return err
 		}
 	}
@@ -695,7 +735,7 @@ func (h *MemoPDHandler) list(c *fiber.Ctx, approvalOnly bool) error {
 		var m memoPD
 		if err := rows.Scan(&m.ID, &m.MemoPDNo, &m.ProjectCode, &m.ProjectName, &m.JobCode, &m.DeliveryPlace,
 			&m.ReceivedDrawingDate, &m.NeedDate, &m.SiteDeliveryDate,
-			&m.RequestedBy, &m.RequestedByName, &m.ApproverID, &m.ApproverName, &m.Remark, &m.Status, &m.SubmittedAt, &m.CreatedAt, &m.ApprovedAt, &m.RejectReason); err != nil {
+			&m.RequestedBy, &m.RequestedByName, &m.ApproverID, &m.ApproverName, &m.Remark, &m.Status, &m.SubmittedAt, &m.CreatedAt, &m.ApprovedAt, &m.RejectReason, &m.RequestedByUsername, &m.ApproverUsername); err != nil {
 			return err
 		}
 		m.flags(claims.UserID)
@@ -891,7 +931,8 @@ func memoPDLockForDecision(ctx context.Context, tx pgx.Tx, id, userID int64) err
 
 // IcRecord  PUT /memo-pd/:id/ic-record — block 3 of the items (A Qty ที่เบิกใช้, B Scrap Qty, scrap note), filled in by the
 // assigned approver after the goods are received. APPROVED documents only; METAL items only; can be saved again later.
-// Body: {"items":[{"id":<item id>,"used_qty":1,"scrap_qty":0,"scrap_note":"..."}]}
+// Body: {"items":[{"id":<item id>,"used_qty":1,"used_qty_unit":"kg","scrap_qty":0,"scrap_qty_unit":"kg","scrap_actual_unit":"kg","scrap_note":"..."}]}
+// A unit left out falls back to the row's Net Bom unit; a quantity left empty clears its unit.
 func (h *MemoPDHandler) IcRecord(c *fiber.Ctx) error {
 	claims := middleware.GetClaims(c)
 	if claims == nil {
@@ -907,6 +948,9 @@ func (h *MemoPDHandler) IcRecord(c *fiber.Ctx) error {
 			UsedQty   *float64 `json:"used_qty"`
 			ScrapQty  *float64 `json:"scrap_qty"`
 			ScrapNote *string  `json:"scrap_note"`
+			UsedUnit  *string  `json:"used_qty_unit"`
+			ScrapUnit *string  `json:"scrap_qty_unit"`
+			PctUnit   *string  `json:"scrap_actual_unit"`
 		} `json:"items"`
 	}
 	if err := c.BodyParser(&body); err != nil {
@@ -935,18 +979,35 @@ func (h *MemoPDHandler) IcRecord(c *fiber.Ctx) error {
 	if status != "APPROVED" {
 		return fiber.NewError(fiber.StatusConflict, "บันทึกได้เฉพาะใบบันทึกที่อนุมัติแล้ว")
 	}
+	var received bool
+	if err := tx.QueryRow(ctx, memoPDGoodsReceivedSQL, id).Scan(&received); err != nil {
+		return err
+	}
+	if !received {
+		return fiber.NewError(fiber.StatusConflict, "ยังรับของไม่ครบ จึงบันทึกการเบิกใช้ไม่ได้")
+	}
 	for _, it := range body.Items {
 		for _, f := range []*float64{it.UsedQty, it.ScrapQty} {
 			if f != nil && (*f < 0 || memoPDBad(*f)) {
 				return fiber.NewError(fiber.StatusBadRequest, "จำนวนต้องไม่ติดลบ")
 			}
 		}
+		usedUnit, scrapUnit := trimPtr(it.UsedUnit), trimPtr(it.ScrapUnit)
+		pctUnit := trimPtr(it.PctUnit)
+		for _, u := range []*string{usedUnit, scrapUnit, pctUnit} {
+			if u != nil && *u != "kg" && *u != "m" {
+				return fiber.NewError(fiber.StatusBadRequest, "หน่วยต้องเป็น kg หรือ m")
+			}
+		}
 		note := trimPtr(it.ScrapNote)
 		if note != nil && utf8.RuneCountInString(*note) > 500 {
 			return fiber.NewError(fiber.StatusBadRequest, "หมายเหตุ Scrap ยาวเกิน 500 ตัวอักษร")
 		}
-		if _, err := tx.Exec(ctx, `UPDATE memo_pd_item SET used_qty = $1, scrap_qty = $2, scrap_note = $3
-			WHERE id = $4 AND memo_pd_id = $5 AND item_type = 'METAL'`, it.UsedQty, it.ScrapQty, note, it.ID, id); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE memo_pd_item SET used_qty = $1::numeric, scrap_qty = $2::numeric, scrap_note = $3,
+			used_qty_unit  = CASE WHEN $1::numeric IS NULL THEN NULL ELSE COALESCE($6::varchar, net_bom_unit) END,
+			scrap_qty_unit = CASE WHEN $2::numeric IS NULL THEN NULL ELSE COALESCE($7::varchar, net_bom_unit) END,
+			scrap_actual_unit = CASE WHEN $1::numeric IS NULL THEN NULL ELSE COALESCE($8::varchar, net_bom_unit) END
+			WHERE id = $4 AND memo_pd_id = $5 AND item_type = 'METAL'`, it.UsedQty, it.ScrapQty, note, it.ID, id, usedUnit, scrapUnit, pctUnit); err != nil {
 			return err
 		}
 	}

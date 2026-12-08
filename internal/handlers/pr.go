@@ -837,6 +837,16 @@ func (h *PRHandler) deductStockOnSubmit(ctx context.Context, tx pgx.Tx, prID int
 	}
 	rows.Close()
 
+	// stock is taken from the PR project's own warehouse (customer projects: the default warehouse)
+	prProject := ""
+	if projectCode != nil {
+		prProject = *projectCode
+	}
+	stockWH, err := projectStockWarehouse(ctx, tx, prProject)
+	if err != nil {
+		return err
+	}
+
 	for _, l := range lines {
 		if !l.DeductStock {
 			if _, err := tx.Exec(ctx, `
@@ -854,7 +864,7 @@ func (h *PRHandler) deductStockOnSubmit(ctx context.Context, tx pgx.Tx, prID int
 		var available float64
 		var unit *string
 		err := tx.QueryRow(ctx,
-			`SELECT id, qty, unit FROM stock_item WHERE mat_code = $1 FOR UPDATE`, l.MatCode,
+			`SELECT id, qty, unit FROM stock_item WHERE mat_code = $1 AND warehouse_code = $2 FOR UPDATE`, l.MatCode, stockWH,
 		).Scan(&itemID, &available, &unit)
 		hasStockItem := err == nil
 		if !hasStockItem {

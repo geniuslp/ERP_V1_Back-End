@@ -360,14 +360,14 @@ type linkedStockRow struct {
 	MatSubgroupName *string
 }
 
-// queryLinkedWarehouseStock returns flat per-item stock straight from stock_item (one row per
-// mat_code, global qty — stock_inventory is deliberately NOT read: it has no verified sync with
+// queryLinkedWarehouseStock returns the stock of one warehouse straight from stock_item (one row per
+// mat_code in that warehouse — stock_inventory is deliberately NOT read: it has no verified sync with
 // stock_item's other writers). Shared by the TRANSFER picker and the project stock
 // ("คงเหลือวัสดุ") page for warehouse-linked projects. matNameID/search are optional filters;
 // onlyPositive drops items with qty = 0.
-func queryLinkedWarehouseStock(ctx context.Context, db *pgxpool.Pool, matNameID int, search string, onlyPositive bool) ([]linkedStockRow, error) {
-	args := []interface{}{}
-	where := "WHERE 1=1"
+func queryLinkedWarehouseStock(ctx context.Context, db *pgxpool.Pool, whCode string, matNameID int, search string, onlyPositive bool) ([]linkedStockRow, error) {
+	args := []interface{}{whCode}
+	where := "WHERE si.warehouse_code = $1"
 	if onlyPositive {
 		where += " AND si.qty > 0"
 	}
@@ -540,9 +540,8 @@ func (h *IcProjectMovementHandler) availableMaterials(c *fiber.Ctx, projectCode,
 		return fiber.NewError(fiber.StatusInternalServerError, err.Error())
 	}
 	if linkedWH != "" {
-		// Warehouse-linked ISSUE / TRANSFER source: flat stock_item.qty per mat_code (global, no
-		// per-warehouse breakdown).
-		items, err := queryLinkedWarehouseStock(context.Background(), h.db,
+		// Warehouse-linked ISSUE / TRANSFER source: stock_item of the linked warehouse.
+		items, err := queryLinkedWarehouseStock(context.Background(), h.db, linkedWH,
 			c.QueryInt("mat_name_id", 0), strings.TrimSpace(c.Query("q")), true)
 		if err != nil {
 			return fiber.NewError(fiber.StatusInternalServerError, err.Error())
@@ -785,7 +784,7 @@ func (h *IcProjectMovementHandler) AddMovementLine(c *fiber.Ctx) error {
 	// remaining (pool first locked, then cost item — same order as postMovementTx).
 	var qtyOnHand float64
 	if linkedWH != "" {
-		err = tx.QueryRow(ctx, `SELECT qty FROM stock_item WHERE mat_code = $1 FOR UPDATE`, req.MatCode).Scan(&qtyOnHand)
+		err = tx.QueryRow(ctx, `SELECT qty FROM stock_item WHERE mat_code = $1 AND warehouse_code = $2 FOR UPDATE`, req.MatCode, linkedWH).Scan(&qtyOnHand)
 	} else {
 		var poolQty, itemQty float64
 		perr := tx.QueryRow(ctx, `
@@ -1376,7 +1375,7 @@ func (h *IcProjectMovementHandler) postMovementTx(c *fiber.Ctx, ctx context.Cont
 			var itemID int64
 			var itemQty, itemUnitCost float64
 			var itemLoc string
-			if err := tx.QueryRow(ctx, `SELECT id, qty, location_code, COALESCE(unit_cost, 0) FROM stock_item WHERE mat_code = $1 FOR UPDATE`, r.line.MatCode).Scan(&itemID, &itemQty, &itemLoc, &itemUnitCost); err == pgx.ErrNoRows {
+			if err := tx.QueryRow(ctx, `SELECT id, qty, location_code, COALESCE(unit_cost, 0) FROM stock_item WHERE mat_code = $1 AND warehouse_code = $2 FOR UPDATE`, r.line.MatCode, linkedWH).Scan(&itemID, &itemQty, &itemLoc, &itemUnitCost); err == pgx.ErrNoRows {
 				return fiber.NewError(fiber.StatusBadRequest, fmt.Sprintf("%s: not found in stock_item", r.line.MatCode))
 			} else if err != nil {
 				return fiber.NewError(fiber.StatusInternalServerError, err.Error())
@@ -1505,27 +1504,29 @@ func (h *IcProjectMovementHandler) postMovementTx(c *fiber.Ctx, ctx context.Cont
 		}
 
 		if r.dstWH != "" {
-			// Project -> Stock: credit stock_item.qty (flat, global) instead of a
+			// Project -> Stock: credit stock_item.qty of the destination warehouse instead of a
 			// destination cost item; the source cost-item deduction above already ran.
 			// Same auto-create pattern as CreateMaterial: stock_item must exist for the mat_code.
 			if _, err := tx.Exec(ctx, `
-				INSERT INTO stock_item (mat_code, item_name, unit, qty)
+				INSERT INTO stock_item (mat_code, item_name, unit, qty, warehouse_code, location_code)
 				SELECT mc.mat_code,
 				       COALESCE(NULLIF(TRIM(CONCAT_WS(' ', NULLIF(TRIM(mn.mat_name), ''), NULLIF(TRIM(sp.spec_description), ''), NULLIF(REGEXP_REPLACE(TRIM(br.brand_name), '^-+$', ''), ''))), ''), mc.mat_code),
-				       COALESCE(u.unit_name, '-'), 0
+				       COALESCE(u.unit_name, '-'), 0, $2::varchar,
+				       COALESCE((SELECT l.location_code FROM location l WHERE l.warehouse_code = $2::varchar AND l.is_active
+				                 ORDER BY (l.location_code = $2::varchar) DESC, l.id LIMIT 1), 'SAL')
 				FROM material_code mc
 				LEFT JOIN mat_name mn  ON mc.mat_name_id = mn.id
 				LEFT JOIN spec_size sp ON mc.spec_id = sp.id
 				LEFT JOIN brand br ON br.id = mc.brand_id
 				LEFT JOIN unit u       ON mc.unit_id = u.id
 				WHERE mc.mat_code = $1
-				ON CONFLICT (mat_code) DO NOTHING`, r.line.MatCode); err != nil {
+				ON CONFLICT (mat_code, warehouse_code) DO NOTHING`, r.line.MatCode, r.dstWH); err != nil {
 				return fiber.NewError(fiber.StatusInternalServerError, err.Error())
 			}
 			var itemID int64
 			var itemBefore float64
 			var itemLoc string
-			if err := tx.QueryRow(ctx, `SELECT id, qty, location_code FROM stock_item WHERE mat_code = $1 FOR UPDATE`, r.line.MatCode).Scan(&itemID, &itemBefore, &itemLoc); err != nil {
+			if err := tx.QueryRow(ctx, `SELECT id, qty, location_code FROM stock_item WHERE mat_code = $1 AND warehouse_code = $2 FOR UPDATE`, r.line.MatCode, r.dstWH).Scan(&itemID, &itemBefore, &itemLoc); err != nil {
 				return fiber.NewError(fiber.StatusBadRequest, fmt.Sprintf("%s: not found in stock_item / material_code", r.line.MatCode))
 			}
 			if _, err := tx.Exec(ctx, `UPDATE stock_item SET qty = qty + $1, updated_at = NOW() WHERE id = $2`, r.line.Qty, itemID); err != nil {
@@ -1709,6 +1710,7 @@ func queryProjectCostTransactions(ctx context.Context, db queryRower, projectCod
 			JOIN ic_project_movement m ON m.id = ml.movement_id
 			LEFT JOIN material_code mc ON mc.mat_code = ml.mat_code
 			LEFT JOIN stock_item si ON si.mat_code = ml.mat_code
+				AND si.warehouse_code = (SELECT `+projectStockWarehouseSQL("wp")+` FROM project wp WHERE wp.project_code = m.project_code)
 			WHERE m.project_code = $1 AND m.status = 'POSTED'
 			UNION ALL
 			SELECT -(2000000000 + ml.id), ml.mat_code, COALESCE(mc.cost_subgroup_id, 0), ml.qty,
@@ -1720,6 +1722,7 @@ func queryProjectCostTransactions(ctx context.Context, db queryRower, projectCod
 			JOIN ic_project_movement m ON m.id = ml.movement_id
 			LEFT JOIN material_code mc ON mc.mat_code = ml.mat_code
 			LEFT JOIN stock_item si ON si.mat_code = ml.mat_code
+				AND si.warehouse_code = (SELECT `+projectStockWarehouseSQL("wp")+` FROM project wp WHERE wp.project_code = ml.to_project_code)
 			WHERE ml.to_project_code = $1 AND m.doc_type = 'TRANSFER' AND m.status = 'POSTED'
 		), run AS (
 			SELECT l.*, SUM(l.qty) OVER (PARTITION BY l.mat_code, l.cost_subgroup_id
@@ -1900,7 +1903,7 @@ func (h *IcProjectMovementHandler) ListProjectStock(c *fiber.Ctx) error {
 	if linkedWH != "" {
 		// Warehouse-linked project: its balance lives in the general stock system, not in
 		// ic_project_cost_item. job_code is ignored (warehouse stock has no cost subgroup).
-		items, err := queryLinkedWarehouseStock(context.Background(), h.db, 0, search, onlyWithStock)
+		items, err := queryLinkedWarehouseStock(context.Background(), h.db, linkedWH, 0, search, onlyWithStock)
 		if err != nil {
 			return fiber.NewError(fiber.StatusInternalServerError, err.Error())
 		}

@@ -935,7 +935,7 @@ func (h *POHandler) Get(c *fiber.Ctx) error {
 		LEFT JOIN mat_name      mn ON mn.id = mc.mat_name_id
 		LEFT JOIN spec_size     ss ON ss.id = mc.spec_id
 		LEFT JOIN brand         b  ON b.id  = mc.brand_id
-		LEFT JOIN stock_item    si  ON si.mat_code = pol.mat_code
+		LEFT JOIN stock_item    si  ON si.mat_code = pol.mat_code AND si.warehouse_code = `+poStockWarehouseSQL("pol.po_id")+`
 		LEFT JOIN purchase_request_line prl ON prl.id = pol.pr_line_id
 		LEFT JOIN cost_subgroup csg  ON csg.id = pol.cost_subgroup_id
 		LEFT JOIN cost_group    cg   ON cg.id = csg.group_id

@@ -105,7 +105,7 @@ func (h *StockItemHandler) buildWarehouseUploadPlan(c *fiber.Ctx) (*whUploadPlan
 	}
 	existing := map[string]cur{}
 	if len(matCodes) > 0 {
-		dbRows, err := h.db.Query(ctx, `SELECT mat_code, qty, warehouse_code FROM stock_item WHERE mat_code = ANY($1)`, matCodes)
+		dbRows, err := h.db.Query(ctx, `SELECT mat_code, qty, warehouse_code FROM stock_item WHERE mat_code = ANY($1) AND warehouse_code = $2`, matCodes, wh)
 		if err != nil {
 			return nil, err
 		}
@@ -180,8 +180,6 @@ func (h *StockItemHandler) buildWarehouseUploadPlan(c *fiber.Ctx) (*whUploadPlan
 			bad("duplicate", fmt.Sprintf("รหัสวัสดุ %s ซ้ำในไฟล์ (ซ้ำกับแถว %d)", p.MatCode, firstRow))
 		case !found:
 			bad("code_not_found", fmt.Sprintf("ไม่พบรหัสวัสดุ %s ในข้อมูลหลัก", p.MatCode))
-		case inStock && e.wh != wh:
-			bad("other_warehouse", fmt.Sprintf("%s อยู่ในคลัง %s ไม่ใช่คลัง %s ที่เลือก", p.MatCode, e.wh, wh))
 		case p.Qty < 0 || math.IsNaN(p.Qty):
 			bad("invalid_qty", fmt.Sprintf("%s: จำนวนต้องไม่ติดลบ", p.MatCode))
 		}
@@ -208,7 +206,7 @@ func (h *StockItemHandler) buildWarehouseUploadPlan(c *fiber.Ctx) (*whUploadPlan
 
 // PreviewWarehouseUpload godoc
 // @Summary      Warehouse stock upload — preview (writes nothing)
-// @Description  multipart: file (stock items template), mode = update|add, warehouse_code. Returns every row with the current and resulting quantity and a status (ok, code_not_found, other_warehouse, invalid_qty, duplicate), plus a summary. can_apply is true only when every row is ok.
+// @Description  multipart: file (stock items template), mode = update|add, warehouse_code. Returns every row with the current and resulting quantity and a status (ok, code_not_found, invalid_qty, duplicate), plus a summary. can_apply is true only when every row is ok.
 // @Tags         Stock
 // @Security     BearerAuth
 // @Accept       multipart/form-data
@@ -269,7 +267,7 @@ func (h *StockItemHandler) ApplyWarehouseUpload(c *fiber.Ctx) error {
 		var itemID int64
 		var loc string
 		var before float64
-		err := tx.QueryRow(ctx, `SELECT id, qty, location_code FROM stock_item WHERE mat_code=$1 FOR UPDATE`, r.MatCode).Scan(&itemID, &before, &loc)
+		err := tx.QueryRow(ctx, `SELECT id, qty, location_code FROM stock_item WHERE mat_code=$1 AND warehouse_code=$2 FOR UPDATE`, r.MatCode, plan.Warehouse).Scan(&itemID, &before, &loc)
 		isNew := err == pgx.ErrNoRows
 		if err != nil && !isNew {
 			return err
@@ -282,8 +280,10 @@ func (h *StockItemHandler) ApplyWarehouseUpload(c *fiber.Ctx) error {
 		if isNew {
 			before = 0
 			if err := tx.QueryRow(ctx, `
-				INSERT INTO stock_item (mat_code, item_name, description, description_store, item_type, unit, qty, unit_cost, warehouse_code)
-				VALUES ($1,$2,$3,$4,'CONSUMABLE',$5,$6,$7,$8)
+				INSERT INTO stock_item (mat_code, item_name, description, description_store, item_type, unit, qty, unit_cost, warehouse_code, location_code)
+				VALUES ($1,$2,$3,$4,'CONSUMABLE',$5,$6,$7,$8::varchar,
+				        COALESCE((SELECT l.location_code FROM location l WHERE l.warehouse_code = $8::varchar AND l.is_active
+				                  ORDER BY (l.location_code = $8::varchar) DESC, l.id LIMIT 1), 'SAL'))
 				RETURNING id, location_code`,
 				r.MatCode, r.itemName, r.description, nullableCell(r.descStore), r.Unit, after, r.UnitCost, plan.Warehouse,
 			).Scan(&itemID, &loc); err != nil {

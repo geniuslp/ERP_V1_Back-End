@@ -1322,6 +1322,12 @@ func (h *ICHandler) SubmitReceiveLines(c *fiber.Ctx) error {
 		return fiber.NewError(fiber.StatusBadRequest, msgPONotApproved)
 	}
 
+	// goods go into the stock of this PO's own warehouse
+	stockWH, err := poStockWarehouse(ctx, tx, poID)
+	if err != nil {
+		return err
+	}
+
 	for _, in := range toProcess {
 		var linePOID, lineNo int64
 		var matCode string
@@ -1368,7 +1374,7 @@ func (h *ICHandler) SubmitReceiveLines(c *fiber.Ctx) error {
 					return fmt.Errorf("mat_code %s: failed to set cost_subgroup_id: %w", matCode, err)
 				}
 			}
-			if err := icReceiveToStock(ctx, tx, matCode, lineNo, in.ReceiveQty, unitPrice, poID, claims.UserID, req.ReceiveDocumentID); err != nil {
+			if err := icReceiveToStock(ctx, tx, matCode, stockWH, lineNo, in.ReceiveQty, unitPrice, poID, claims.UserID, req.ReceiveDocumentID); err != nil {
 				return err
 			}
 		case "cost":
@@ -1391,7 +1397,7 @@ func (h *ICHandler) SubmitReceiveLines(c *fiber.Ctx) error {
 				); err != nil {
 					return fmt.Errorf("mat_code %s: failed to set cost_subgroup_id: %w", matCode, err)
 				}
-				if err := icReceiveToStock(ctx, tx, matCode, lineNo, in.ReceiveQty, unitPrice, poID, claims.UserID, req.ReceiveDocumentID); err != nil {
+				if err := icReceiveToStock(ctx, tx, matCode, stockWH, lineNo, in.ReceiveQty, unitPrice, poID, claims.UserID, req.ReceiveDocumentID); err != nil {
 					return err
 				}
 				continue
@@ -1660,11 +1666,13 @@ func icProjectIsWarehouseLinked(ctx context.Context, q icRowQuerier, projectCode
 // not silently papered over. receiveDocumentID is stamped on the new stock_transaction row so it
 // can be attributed back to the specific receive document it was submitted under (a PO can have
 // many), mirroring icReceiveToProjectCost's receive_document_id tagging on the cost side.
-func icReceiveToStock(ctx context.Context, tx pgx.Tx, matCode string, lineNo int64, receiveQty, unitPrice float64, poID, userID, receiveDocumentID int64) error {
-	var itemID int64
+func icReceiveToStock(ctx context.Context, tx pgx.Tx, matCode, whCode string, lineNo int64, receiveQty, unitPrice float64, poID, userID, receiveDocumentID int64) error {
 	var locationCode string
-	if err := tx.QueryRow(ctx, `SELECT id, location_code FROM stock_item WHERE mat_code = $1 FOR UPDATE`, matCode).
-		Scan(&itemID, &locationCode); err != nil {
+	itemID, _, err := findOrCreateStockItemAtWarehouse(ctx, tx, matCode, whCode, userID)
+	if err == nil {
+		err = tx.QueryRow(ctx, `SELECT location_code FROM stock_item WHERE id = $1`, itemID).Scan(&locationCode)
+	}
+	if err != nil {
 		return fiber.NewError(fiber.StatusBadRequest,
 			fmt.Sprintf("line_no %d: mat_code %s has no stock_item row — material master is missing its stock_item counterpart", lineNo, matCode))
 	}
@@ -2247,10 +2255,14 @@ func icReturnFromStock(ctx context.Context, tx pgx.Tx, matCode string, lineNo in
 	var itemID int64
 	var locationCode string
 	var qtyBefore float64
-	if err := tx.QueryRow(ctx, `SELECT id, location_code, qty FROM stock_item WHERE mat_code = $1 FOR UPDATE`, matCode).
+	whCode, err := poStockWarehouse(ctx, tx, poID)
+	if err != nil {
+		return err
+	}
+	if err := tx.QueryRow(ctx, `SELECT id, location_code, qty FROM stock_item WHERE mat_code = $1 AND warehouse_code = $2 FOR UPDATE`, matCode, whCode).
 		Scan(&itemID, &locationCode, &qtyBefore); err != nil {
 		return fiber.NewError(fiber.StatusBadRequest,
-			fmt.Sprintf("รายการที่ %d: ไม่พบสต๊อกของวัสดุ %s", lineNo, matCode))
+			fmt.Sprintf("รายการที่ %d: ไม่พบสต๊อกของวัสดุ %s ในคลัง %s", lineNo, matCode, whCode))
 	}
 	if returnQty > qtyBefore {
 		return fiber.NewError(fiber.StatusBadRequest,

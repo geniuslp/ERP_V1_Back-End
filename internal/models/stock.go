@@ -105,7 +105,8 @@ type StockInventoryFilter struct {
 }
 
 type BatchStockLookupRequest struct {
-	Codes []string `json:"codes"`
+	Codes       []string `json:"codes"`
+	ProjectCode string   `json:"project_code"` // picks the warehouse whose quantity is returned
 }
 
 type AdjustStockRequest struct {

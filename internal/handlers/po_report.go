@@ -55,8 +55,9 @@ END)`
 // History godoc
 // @Summary      รายงานประวัติใบสั่ง (PO เท่านั้น ทุกสถานะ ไม่สนสถานะ) จัดกลุ่มตามใบสั่ง
 // @Description  Each group = one PO (supplier + PO number) with ALL its lines (any PO / line status) and the PO subtotal
-// @Description  (before VAT); grand_total = sum of the subtotals. project_code is required.
-// @Description  Filters: project_code, job_code (the line's job), supplier_id, date_from / date_to (po_date, YYYY-MM-DD).
+// @Description  (before VAT); grand_total = sum of the subtotals. Every filter is optional (nothing set = everything).
+// @Description  Filters: project_code, job_code (the line's job), supplier_id, mat_code, date_from / date_to (po_date, YYYY-MM-DD).
+// @Description  mat_code keeps only that material's lines (work orders have no material, so they drop out).
 // @Tags         POReport
 // @Security     BearerAuth
 // @Produce      json
@@ -76,9 +77,10 @@ func (h *POReportHandler) History(c *fiber.Ctx) error { return h.report(c, false
 func (h *POReportHandler) PendingReceipt(c *fiber.Ctx) error { return h.report(c, true) }
 
 func (h *POReportHandler) report(c *fiber.Ctx, pending bool) error {
-	// The project is mandatory unless all_projects=true (the screen validates it too).
+	// Pending receipt: the project is mandatory unless all_projects=true (the screen validates it too).
+	// History: no project means every project.
 	allProjects := c.Query("all_projects") == "true"
-	if !allProjects && strings.TrimSpace(c.Query("project_code")) == "" {
+	if pending && !allProjects && strings.TrimSpace(c.Query("project_code")) == "" {
 		return fiber.NewError(fiber.StatusBadRequest, "กรุณาเลือกโครงการ")
 	}
 	// doc_type: PO (default) | WO | ALL. WO has no receiving flow, so the pending-receipt report never lists WOs.
@@ -87,7 +89,11 @@ func (h *POReportHandler) report(c *fiber.Ctx, pending bool) error {
 		docType = "PO"
 	}
 	wantPO := docType == "PO" || docType == "ALL"
-	wantWO := (docType == "WO" || docType == "ALL") && !pending
+	matCode := ""
+	if !pending {
+		matCode = strings.TrimSpace(c.Query("mat_code"))
+	}
+	wantWO := (docType == "WO" || docType == "ALL") && !pending && matCode == ""
 	// History: every PO regardless of status (only soft-deleted ones are left out) and every line.
 	where := []string{"po.deleted_at IS NULL"}
 	qtyExpr := "COALESCE(pol.qty_ordered, 0)::float8"
@@ -121,6 +127,9 @@ func (h *POReportHandler) report(c *fiber.Ctx, pending bool) error {
 	}
 	if v := strings.TrimSpace(c.Query("date_to")); v != "" {
 		add("po.po_date <= ?::date", v)
+	}
+	if matCode != "" {
+		add("pol.mat_code = ?", matCode)
 	}
 
 	groups := []*poReportGroup{}
@@ -197,4 +206,30 @@ func (h *POReportHandler) report(c *fiber.Ctx, pending bool) error {
 		g.Subtotal = woRound2(g.Subtotal)
 	}
 	return c.JSON(fiber.Map{"success": true, "data": fiber.Map{"groups": groups, "grand_total": woRound2(grand)}})
+}
+
+// poPurchasedMaterialSQL: condition on material_code (alias mc) for GET /master/allMaterial?purchased=true — only
+// materials ordered on a PO matching po_project_code / po_supplier_id / po_job_code / po_date_from / po_date_to (all
+// optional). Used by the purchase history report's MatCode picker. Appends its values to args.
+func poPurchasedMaterialSQL(c *fiber.Ctx, args *[]interface{}) string {
+	where := []string{"po.deleted_at IS NULL", "pol.mat_code = mc.mat_code"}
+	for _, f := range []struct{ param, cond string }{
+		{"po_project_code", "po.project_code = ?"},
+		{"po_supplier_id", "po.supplier_id = ?::bigint"},
+		{"po_job_code", poReportLineJobSQL + " = ?"},
+		{"po_date_from", "po.po_date >= ?::date"},
+		{"po_date_to", "po.po_date <= ?::date"},
+	} {
+		if v := strings.TrimSpace(c.Query(f.param)); v != "" {
+			*args = append(*args, v)
+			where = append(where, strings.Replace(f.cond, "?", fmt.Sprintf("$%d", len(*args)), 1))
+		}
+	}
+	return `EXISTS (SELECT 1 FROM purchase_order po
+		JOIN purchase_order_line pol ON pol.po_id = po.id
+		LEFT JOIN cost_subgroup csg ON csg.id = pol.cost_subgroup_id
+		LEFT JOIN cost_group cg ON cg.id = csg.group_id
+		LEFT JOIN cost_job cj ON cj.id = cg.job_id
+		LEFT JOIN cost_subject csub ON csub.id = cj.subject_id
+		WHERE ` + strings.Join(where, " AND ") + ")"
 }

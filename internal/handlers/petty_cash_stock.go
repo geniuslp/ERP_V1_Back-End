@@ -146,7 +146,7 @@ func postPCStockIn(ctx context.Context, tx pgx.Tx, pcID int64, pcNo string, user
 		unitCost := l.amount / qty
 		remark := fmt.Sprintf("เบิกเงินสดย่อย %s รายการที่ %d", pcNo, l.lineNo)
 		if toStock {
-			if err := pcReceiveToGeneralStock(ctx, tx, pcID, l, qty, unitCost, remark, userID); err != nil {
+			if err := pcReceiveToGeneralStock(ctx, tx, pcID, projectCode, l, qty, unitCost, remark, userID); err != nil {
 				return err
 			}
 			continue
@@ -179,12 +179,19 @@ func postPCStockIn(ctx context.Context, tx pgx.Tx, pcID int64, pcNo string, user
 // pcReceiveToGeneralStock is icReceiveToStock for a petty cash line: stock_item.qty += qty (unit_cost = this line's) and
 // a stock_transaction 'IN' row pointing at the document. Like the PO receive, the line's cost code goes onto the
 // material master when the master has none (an existing master code is never replaced).
-func pcReceiveToGeneralStock(ctx context.Context, tx pgx.Tx, pcID int64, l pcStockInLine, qty, unitCost float64, remark string, userID int64) error {
+func pcReceiveToGeneralStock(ctx context.Context, tx pgx.Tx, pcID int64, projectCode string, l pcStockInLine, qty, unitCost float64, remark string, userID int64) error {
 	var itemID int64
 	var location *string
 	var qtyBefore float64
-	if err := tx.QueryRow(ctx, `SELECT id, location_code, qty FROM stock_item WHERE mat_code = $1 FOR UPDATE`, l.matCode).
-		Scan(&itemID, &location, &qtyBefore); err != nil {
+	whCode, err := projectStockWarehouse(ctx, tx, projectCode)
+	if err != nil {
+		return err
+	}
+	itemID, _, err = findOrCreateStockItemAtWarehouse(ctx, tx, l.matCode, whCode, userID)
+	if err == nil {
+		err = tx.QueryRow(ctx, `SELECT location_code, qty FROM stock_item WHERE id = $1 FOR UPDATE`, itemID).Scan(&location, &qtyBefore)
+	}
+	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return fiber.NewError(fiber.StatusBadRequest, fmt.Sprintf(
 				"รายการที่ %d: รหัสวัสดุ %s ยังไม่มีในคลังกลาง จึงเข้าคลังไม่ได้", l.lineNo, l.matCode))

@@ -318,7 +318,7 @@ func (h *POApprovalHandler) GetDetail(c *fiber.Ctx) error {
 		LEFT JOIN spec_size     ss ON ss.id = mc.spec_id
 		LEFT JOIN brand         b  ON b.id  = mc.brand_id
 		LEFT JOIN unit          u  ON u.id  = mc.unit_id
-		LEFT JOIN stock_item    si ON si.mat_code = pol.mat_code
+		LEFT JOIN stock_item    si ON si.mat_code = pol.mat_code AND si.warehouse_code = `+poStockWarehouseSQL("pol.po_id")+`
 		WHERE pol.po_id = $1
 		ORDER BY pol.line_no`, id)
 	if err != nil {

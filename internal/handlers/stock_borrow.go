@@ -678,7 +678,9 @@ func (h *StockBorrowHandler) ScanQR(c *fiber.Ctx) error {
 		       si.qr_code, si.is_active, si.created_at, si.updated_at
 		FROM stock_item si
 		LEFT JOIN stock_category sc ON sc.id = si.category_id
-		WHERE si.mat_code = $1 OR si.qr_code = $1`, itemCode,
+		WHERE si.mat_code = $1 OR si.qr_code = $1
+		ORDER BY (si.qr_code IS NOT DISTINCT FROM $1) DESC, (si.qty > 0) DESC, (si.warehouse_code = 'FAC-S') DESC, si.id
+		LIMIT 1`, itemCode,
 	).Scan(
 		&item.ID, &item.MatCode, &item.ItemName, &item.Description,
 		&item.CategoryID, &item.CategoryName,

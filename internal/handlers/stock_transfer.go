@@ -580,9 +580,8 @@ func creditStockItem(ctx context.Context, tx pgx.Tx, itemID int64, qty float64) 
 
 // findOrCreateStockItemAtWarehouse finds the stock_item row for mat_code at
 // whCode, or clones one from any existing row with that mat_code (qty=0) if
-// none exists yet. Requires stock_item to have a UNIQUE(mat_code, warehouse_code)
-// constraint (not a bare UNIQUE(mat_code)) so more than one warehouse can carry
-// the same mat_code — see the ALTER in the schema SQL provided alongside this handler.
+// none exists yet (UNIQUE(mat_code, warehouse_code), migration 099). The new row
+// gets the warehouse's own location. pgx.ErrNoRows = no row anywhere to clone.
 func findOrCreateStockItemAtWarehouse(ctx context.Context, tx pgx.Tx, matCode, whCode string, userID int64) (itemID int64, unit string, err error) {
 	err = tx.QueryRow(ctx, `SELECT id, unit FROM stock_item WHERE mat_code=$1 AND warehouse_code=$2 FOR UPDATE`,
 		matCode, whCode).Scan(&itemID, &unit)
@@ -594,8 +593,10 @@ func findOrCreateStockItemAtWarehouse(ctx context.Context, tx pgx.Tx, matCode, w
 		INSERT INTO stock_item (mat_code, item_name, description, category_id, item_type, tracking_type,
 		                         unit, qty, unit_cost, warehouse_code, location_code, created_by)
 		SELECT mat_code, item_name, description, category_id, item_type, tracking_type,
-		       unit, 0, unit_cost, $2, location_code, $3
-		FROM stock_item WHERE mat_code=$1 LIMIT 1
+		       unit, 0, unit_cost, $2::varchar,
+		       COALESCE((SELECT l.location_code FROM location l WHERE l.warehouse_code = $2::varchar AND l.is_active
+		                 ORDER BY (l.location_code = $2::varchar) DESC, l.id LIMIT 1), location_code), $3
+		FROM stock_item WHERE mat_code=$1 ORDER BY (warehouse_code = 'FAC-S') DESC, id LIMIT 1
 		RETURNING id, unit`, matCode, whCode, userID,
 	).Scan(&itemID, &unit)
 	if err != nil {

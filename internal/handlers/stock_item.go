@@ -737,7 +737,7 @@ func (h *StockItemHandler) ImportExcel(c *fiber.Ctx) error {
 		_, err = tx.Exec(ctx, `
 			INSERT INTO stock_item (mat_code, item_name, description, description_store, item_type, unit, qty, unit_cost)
 			VALUES ($1,$2,$3,$4,'CONSUMABLE',$5,$6,$7)
-			ON CONFLICT (mat_code) DO UPDATE
+			ON CONFLICT (mat_code, warehouse_code) DO UPDATE
 			SET item_name=EXCLUDED.item_name,
 			    description=EXCLUDED.description,
 			    description_store=EXCLUDED.description_store,
@@ -931,14 +931,18 @@ func (h *StockItemHandler) Lookup(c *fiber.Ctx) error {
 	// When stock_inventory DOES have rows, keep summing those as the real per-location
 	// breakdown, since that's the more granular source once it actually exists.
 	err := h.db.QueryRow(ctx, `
-		SELECT si.item_name,
-		       CASE WHEN COUNT(inv.id) = 0 THEN si.qty
-		            ELSE COALESCE(SUM(inv.qty_on_hand), 0)
-		       END AS qty_on_hand
-		FROM stock_item si
-		LEFT JOIN stock_inventory inv ON inv.item_id = si.id
-		WHERE si.mat_code = $1
-		GROUP BY si.item_name, si.qty`, matCode,
+		SELECT MAX(x.item_name), SUM(x.qty_on_hand) -- total of every warehouse
+		FROM (
+			SELECT si.item_name,
+			       CASE WHEN COUNT(inv.id) = 0 THEN si.qty
+			            ELSE COALESCE(SUM(inv.qty_on_hand), 0)
+			       END AS qty_on_hand
+			FROM stock_item si
+			LEFT JOIN stock_inventory inv ON inv.item_id = si.id
+			WHERE si.mat_code = $1
+			GROUP BY si.id, si.item_name, si.qty
+		) x
+		HAVING COUNT(*) > 0`, matCode,
 	).Scan(&itemName, &qtyOnHand)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {

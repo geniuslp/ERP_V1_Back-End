@@ -226,11 +226,16 @@ func (h *GoodsReceiptHandler) Receive(c *fiber.Ctx) error {
 			continue
 		}
 
-		var itemID int64
 		var itemLocationCode string
-		if err := tx.QueryRow(ctx, `
-			SELECT id, location_code FROM stock_item WHERE mat_code = $1`, line.MatCode,
-		).Scan(&itemID, &itemLocationCode); err != nil {
+		grnWH, err := poStockWarehouse(ctx, tx, req.POID)
+		if err != nil {
+			return err
+		}
+		itemID, _, err := findOrCreateStockItemAtWarehouse(ctx, tx, line.MatCode, grnWH, claims.UserID)
+		if err == nil {
+			err = tx.QueryRow(ctx, `SELECT location_code FROM stock_item WHERE id = $1`, itemID).Scan(&itemLocationCode)
+		}
+		if err != nil {
 			lineErrors = append(lineErrors, fmt.Sprintf("mat_code %s: not found in stock_item — cannot receive into a non-existent stock item", line.MatCode))
 			continue
 		}

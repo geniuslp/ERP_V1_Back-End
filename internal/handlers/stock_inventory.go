@@ -151,11 +151,21 @@ func (h *StockInventoryHandler) BatchLookup(c *fiber.Ctx) error {
 	}
 
 	ctx := context.Background()
+	// quantity of the document's own warehouse (project_code empty = the default warehouse)
+	whCode, err := projectStockWarehouse(ctx, h.db, req.ProjectCode)
+	if err != nil {
+		return err
+	}
 	rows, err := h.db.Query(ctx, `
-		SELECT mat_code, item_name, qty, unit_cost, warehouse_code, location_code
+		SELECT mat_code, MAX(item_name),
+		       COALESCE(SUM(qty) FILTER (WHERE warehouse_code = $2::varchar), 0),
+		       COALESCE(MAX(unit_cost) FILTER (WHERE warehouse_code = $2::varchar), MAX(unit_cost)),
+		       $2::varchar,
+		       COALESCE(MAX(location_code) FILTER (WHERE warehouse_code = $2::varchar), '')
 		FROM stock_item
-		WHERE mat_code = ANY($1)`,
-		req.Codes,
+		WHERE mat_code = ANY($1)
+		GROUP BY mat_code`,
+		req.Codes, whCode,
 	)
 	if err != nil {
 		return err
