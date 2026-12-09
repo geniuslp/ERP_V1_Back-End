@@ -558,10 +558,11 @@ func (h *IcProjectMovementHandler) availableMaterials(c *fiber.Ctx, projectCode,
 		return c.JSON(fiber.Map{"success": true, "data": result})
 	}
 
-	// ISSUE draws from the receipt pool (received - issued); TRANSFER from cost-item on-hand plus the pool's
-	// remaining (received via PO, not yet issued), summed per (project, mat_code, cost_subgroup).
+	// ISSUE and TRANSFER both draw from the project's whole stock: cost-item on-hand plus the pool's remaining
+	// (received via PO, not yet issued), summed per (project, mat_code, cost_subgroup) - the same figure the project's
+	// stock page shows.
 	table, qtyExpr := "ic_project_receipt_pool", "(ici.qty_received - ici.qty_issued)"
-	if docType == "TRANSFER" {
+	if docType == "TRANSFER" || docType == "ISSUE" {
 		table = `(SELECT u.project_code, u.mat_code, u.cost_subgroup_id, SUM(u.q) AS qty
 			FROM (
 				SELECT project_code, mat_code, cost_subgroup_id, GREATEST(qty_on_hand, 0) AS q FROM ic_project_cost_item
@@ -781,7 +782,7 @@ func (h *IcProjectMovementHandler) AddMovementLine(c *fiber.Ctx) error {
 		return fiber.NewError(fiber.StatusBadRequest, "TRANSFER source and destination are identical")
 	}
 
-	// ISSUE draws from the receipt pool; TRANSFER from the project's cost-item balance plus its receipt pool
+	// ISSUE and TRANSFER both draw from the project's cost-item balance plus its receipt pool
 	// remaining (pool first locked, then cost item — same order as postMovementTx).
 	var qtyOnHand float64
 	if linkedWH != "" {
@@ -795,7 +796,7 @@ func (h *IcProjectMovementHandler) AddMovementLine(c *fiber.Ctx) error {
 		if perr != nil && perr != pgx.ErrNoRows {
 			return fiber.NewError(fiber.StatusInternalServerError, perr.Error())
 		}
-		if docType == "TRANSFER" {
+		if docType == "TRANSFER" || docType == "ISSUE" {
 			ierr := tx.QueryRow(ctx, `
 				SELECT qty_on_hand FROM ic_project_cost_item
 				WHERE project_code = $1 AND mat_code = $2 AND cost_subgroup_id = $3
@@ -1244,8 +1245,8 @@ func (h *IcProjectMovementHandler) postMovementTx(c *fiber.Ctx, ctx context.Cont
 		if linkedWH != "" {
 			// Source is the general stock system: nothing to resolve here, it is locked and
 			// deducted per line below.
-		} else if docType == "TRANSFER" {
-			if srcKey == dstKey {
+		} else if docType == "TRANSFER" || docType == "ISSUE" {
+			if docType == "TRANSFER" && srcKey == dstKey {
 				return fiber.NewError(fiber.StatusBadRequest, fmt.Sprintf("%s: TRANSFER source and destination are identical", l.MatCode))
 			}
 			// The source is the project's cost item and/or its receipt pool (received via PO, not yet issued):
@@ -1308,7 +1309,7 @@ func (h *IcProjectMovementHandler) postMovementTx(c *fiber.Ctx, ctx context.Cont
 	for _, r := range resolved {
 		if linkedWH != "" {
 			// no pool / source cost item to lock
-		} else if docType == "TRANSFER" {
+		} else if docType == "TRANSFER" || docType == "ISSUE" {
 			if id, ok := itemIDByKey[r.srcKey]; ok {
 				itemIDSet[id] = true
 			}
@@ -1405,7 +1406,7 @@ func (h *IcProjectMovementHandler) postMovementTx(c *fiber.Ctx, ctx context.Cont
 			if unitCost == 0 && dstState != nil {
 				unitCost = dstState.UnitCost
 			}
-		} else if docType == "TRANSFER" {
+		} else if docType == "TRANSFER" || docType == "ISSUE" {
 			// Source = the cost item first (the original TRANSFER behaviour, unchanged when it covers the
 			// qty), then the receipt pool for whatever is left (goods received via PO, not yet issued).
 			srcID, haveItem := itemIDByKey[r.srcKey]
