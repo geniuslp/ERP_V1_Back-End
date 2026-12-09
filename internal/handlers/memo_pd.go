@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -104,6 +105,7 @@ type memoPD struct {
 	CanFillIC           bool               `json:"can_fill_ic"` // approver, APPROVED, goods received: may record block 3
 	ICNotified          bool               `json:"ic_notified"`  // every PO of this Memo PD was received and the approver was told
 	CanEdit             bool               `json:"can_edit"`
+	CanDelete           bool               `json:"can_delete"` // creator only
 	RequestedByUsername *string            `json:"requested_by_username"` // login ID: the signature on the prints
 	ApproverUsername    *string            `json:"approver_username"`
 	Items               []memoPDItem       `json:"items,omitempty"`
@@ -126,14 +128,16 @@ func memoPDScopeSQL(userParam string) string {
 }
 
 // Same rule as Memo: the creator edits / deletes while DRAFT, PENDING_APPROVAL or REJECTED; APPROVED / CANCELLED are locked.
+// The assigned approver may also edit while PENDING_APPROVAL, and so may ADMIN_CENTER in any unlocked status (no delete).
 // Editing while pending does not reset the status (the in-flight approval continues against the edited content).
 func memoPDEditable(status string) bool {
 	return status == "DRAFT" || status == "PENDING_APPROVAL" || status == "REJECTED"
 }
 
 func (m *memoPD) flags(userID int64) {
-	m.CanEdit = m.RequestedBy == userID && memoPDEditable(m.Status)
 	m.CanApprove = m.Status == "PENDING_APPROVAL" && m.ApproverID != nil && *m.ApproverID == userID
+	m.CanDelete = m.RequestedBy == userID && memoPDEditable(m.Status)
+	m.CanEdit = m.CanDelete || m.CanApprove
 	m.CanFillIC = m.Status == "APPROVED" && m.ApproverID != nil && *m.ApproverID == userID
 }
 
@@ -424,13 +428,15 @@ func (it *memoPDItem) normalise(lineNo int, submit bool) error {
 
 // checkRefs: project usable by the caller and (when given) job_code in the project's job_codes, work groups valid,
 // approver in the MEMO_PD eligible pool (Approval Matrix, migration 089).
-func (h *MemoPDHandler) checkRefs(ctx context.Context, tx pgx.Tx, userID int64, p *memoPDPayload) error {
+// keptProject: the project already stored on the document ("" on create). Re-saving it never needs project access,
+// so an approver or admin editing someone else's document is not blocked (same as Memo).
+func (h *MemoPDHandler) checkRefs(ctx context.Context, tx pgx.Tx, userID int64, p *memoPDPayload, keptProject string) error {
 	var projectOK, jobOK bool
 	if err := tx.QueryRow(ctx, `
 		SELECT EXISTS (SELECT 1 FROM project WHERE project_code = $2::varchar)
-		       AND COALESCE(`+projectRelatedScopeSQL("$1::bigint", "$2::varchar")+`, false),
+		       AND ($2::varchar = $4::varchar OR COALESCE(`+projectRelatedScopeSQL("$1::bigint", "$2::varchar")+`, false)),
 		       $3::varchar IS NULL OR EXISTS (SELECT 1 FROM project WHERE project_code = $2::varchar AND $3::varchar = ANY(COALESCE(job_codes, '{}')))`,
-		userID, p.ProjectCode, p.JobCode).Scan(&projectOK, &jobOK); err != nil {
+		userID, p.ProjectCode, p.JobCode, keptProject).Scan(&projectOK, &jobOK); err != nil {
 		return err
 	}
 	switch {
@@ -540,7 +546,7 @@ func (h *MemoPDHandler) Create(c *fiber.Ctx) error {
 		return err
 	}
 	defer tx.Rollback(ctx)
-	if err := h.checkRefs(ctx, tx, claims.UserID, p); err != nil {
+	if err := h.checkRefs(ctx, tx, claims.UserID, p, ""); err != nil {
 		return err
 	}
 	now := bangkokNow()
@@ -601,21 +607,25 @@ func (h *MemoPDHandler) Update(c *fiber.Ctx) error {
 	}
 	defer tx.Rollback(ctx)
 
-	var status string
+	var status, oldProject string
 	var owner int64
-	if err := tx.QueryRow(ctx, `SELECT status, requested_by FROM memo_pd WHERE id = $1 FOR UPDATE`, id).Scan(&status, &owner); err != nil {
+	var oldApprover *int64
+	if err := tx.QueryRow(ctx, `SELECT status, requested_by, approver_id, project_code FROM memo_pd WHERE id = $1 FOR UPDATE`, id).Scan(&status, &owner, &oldApprover, &oldProject); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return fiber.NewError(fiber.StatusNotFound, "ไม่พบใบบันทึก Memo PD")
 		}
 		return err
 	}
-	if owner != claims.UserID {
-		return fiber.NewError(fiber.StatusForbidden, "แก้ไขได้เฉพาะผู้จัดทำ")
+	// who may edit (same as Memo): the creator (needs 1.2 write), ADMIN_CENTER, or the assigned approver while pending
+	isApprover := status == "PENDING_APPROVAL" && oldApprover != nil && *oldApprover == claims.UserID
+	isOwner := owner == claims.UserID && middleware.UserCanMenu(c.Context(), h.db, claims.UserID, "MENU_MEMO_PD_CREATE", "write")
+	if !isOwner && !isApprover && !slices.Contains(claims.Roles, "ADMIN_CENTER") {
+		return fiber.NewError(fiber.StatusForbidden, "แก้ไขได้เฉพาะผู้จัดทำ หรือผู้อนุมัติระหว่างรออนุมัติ")
 	}
 	if !memoPDEditable(status) {
 		return fiber.NewError(fiber.StatusConflict, "ใบบันทึกนี้อนุมัติแล้วหรือถูกยกเลิก แก้ไขไม่ได้")
 	}
-	if err := h.checkRefs(ctx, tx, claims.UserID, p); err != nil {
+	if err := h.checkRefs(ctx, tx, claims.UserID, p, oldProject); err != nil {
 		return err
 	}
 
