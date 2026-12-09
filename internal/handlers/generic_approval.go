@@ -153,6 +153,12 @@ func (h *GenericApprovalHandler) decide(c *fiber.Ctx, action string) error {
 	}
 
 	newValue := cfg.ApprovedValue
+	if action == "APPROVE" {
+		if err := requireWithinLimit(ctx, h.db, docType, int64(docID), &claims.UserID); err != nil {
+			return err
+		}
+	}
+
 	if action == "REJECT" {
 		newValue = cfg.RejectedValue
 	}

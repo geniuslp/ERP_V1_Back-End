@@ -1367,12 +1367,14 @@ func (h *MasterHandler) ListEligibleApprovers(c *fiber.Ctx) error {
 		return fiber.NewError(fiber.StatusBadRequest, "doc_type is required")
 	}
 
+	amount := approverPickAmount(c) // optional: narrows the list to who may approve this amount
 	rows, err := h.db.Query(context.Background(), `
 		SELECT DISTINCT u.id, u.full_name, u.dept_code, d.dept_name, u.employee_code, u.full_name_th, u.is_active, u.username
 		FROM users u
 		LEFT JOIN departments d ON d.dept_code = u.dept_code
-		WHERE `+eligibleApproverCond+`
-		ORDER BY u.full_name`, docType)
+		WHERE (`+eligibleApproverCond+`)
+		  AND `+withinLimitSQL("u.id", "$1", "$2::numeric")+`
+		ORDER BY u.full_name`, docType, amount)
 	if err != nil {
 		return err
 	}

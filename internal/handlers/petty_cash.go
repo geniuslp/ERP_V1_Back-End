@@ -1044,6 +1044,10 @@ func (h *PettyCashHandler) Create(c *fiber.Ctx) error {
 		}
 	}
 
+	if err := requirePendingWithinLimit(ctx, tx, "PETTY_CASH", pcID); err != nil {
+		return err
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
@@ -1169,6 +1173,10 @@ func (h *PettyCashHandler) Update(c *fiber.Ctx) error {
 		return err
 	}
 	if err := insertPCLines(ctx, tx, int64(id), lines); err != nil {
+		return err
+	}
+
+	if err := requirePendingWithinLimit(ctx, tx, "PETTY_CASH", int64(id)); err != nil {
 		return err
 	}
 
@@ -1358,6 +1366,10 @@ func (h *PettyCashHandler) Submit(c *fiber.Ctx) error {
 		FROM petty_cash_requisition WHERE id=$1`,
 		id, pcNo, claims.UserID, *approverID,
 	); err != nil {
+		return err
+	}
+
+	if err := requirePendingWithinLimit(ctx, tx, "PETTY_CASH", int64(id)); err != nil {
 		return err
 	}
 

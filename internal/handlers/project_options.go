@@ -65,7 +65,7 @@ func (h *ProjectHandler) Options(c *fiber.Ctx) error {
 		  AND (p.is_active OR $3::bool)
 		  AND (NOT $4::bool OR COALESCE(NULLIF(p.linked_warehouse_code, ''), NULLIF(p.warehouse_code, '')) IS NOT NULL)
 		  AND (NOT $5::bool OR COALESCE(NULLIF(p.linked_warehouse_code, ''), NULLIF(p.warehouse_code, '')) IS NULL)
-		  AND (NOT $7::bool OR `+projectRelatedScopeSQL("$6", "p.project_code")+`)
+		  AND (NOT ($7::bool OR `+siteRoleSQL("$6")+`) OR `+projectRelatedScopeSQL("$6", "p.project_code")+`)
 		ORDER BY p.project_code`,
 		search, includeClosed, includeInactive, warehouseOnly, excludeWarehouse, uid, related)
 	if err != nil {

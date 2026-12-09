@@ -143,8 +143,33 @@ func TestLastEditedByAndApproverNames(t *testing.T) {
 		t.Errorf("WO before approve: %v", wrow)
 	}
 
-	// B approves through the real config-driven route
+	// B approves through the real config-driven route; approval limit 0 refuses, NULL (unlimited) passes.
+	// B's real PO limit on this DB is put back afterwards.
+	var hadLimit bool
+	var oldLimit *float64
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) > 0, MAX(max_amount)::float8 FROM approval_limit WHERE user_id=$1 AND doc_type='PO'`, b).Scan(&hadLimit, &oldLimit); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if hadLimit {
+			_, _ = pool.Exec(ctx, `UPDATE approval_limit SET max_amount=$2 WHERE user_id=$1 AND doc_type='PO'`, b, oldLimit)
+		} else {
+			_, _ = pool.Exec(ctx, `DELETE FROM approval_limit WHERE user_id=$1 AND doc_type='PO'`, b)
+		}
+	})
+	setLimit := func(v any) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, `INSERT INTO approval_limit (user_id, doc_type, max_amount) VALUES ($1,'PO',$2)
+			ON CONFLICT (user_id, doc_type) DO UPDATE SET max_amount = EXCLUDED.max_amount`, b, v); err != nil {
+			t.Fatal(err)
+		}
+	}
 	as = b
+	setLimit(0)
+	if code, body := do("PUT", fmt.Sprintf("/approval/PO/%d/approve", poID), map[string]any{}); code != 400 {
+		t.Fatalf("approve PO with limit 0: %d %s, want 400", code, body)
+	}
+	setLimit(nil)
 	if code, body := do("PUT", fmt.Sprintf("/approval/PO/%d/approve", poID), map[string]any{}); code != 200 {
 		t.Fatalf("approve PO: %d %s", code, body)
 	}

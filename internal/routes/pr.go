@@ -12,5 +12,5 @@ import (
 func RegisterPRApprovalRoutes(pr fiber.Router, db *pgxpool.Pool) {
 	h := handlers.NewPRApprovalHandler(db)
 	pr.Get("/", h.List)
-	pr.Get("/:id", h.GetDetail)
+	pr.Get("/:id", handlers.NewSiteScope(db).PR(), h.GetDetail)
 }

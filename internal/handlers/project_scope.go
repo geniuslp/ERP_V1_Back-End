@@ -11,7 +11,8 @@ import (
 
 // Users of the Project department (departments.dept_code = projectDeptCode) only see the projects they are
 // responsible for (project_responsible_person) or involved in (project_related_person), and the documents of those
-// projects. Everyone else is unrestricted.
+// projects. Holders of the site role (siteRoleCode, "SC หน้างาน") are restricted the same way, and for them a warehouse
+// project is visible only when they are listed in it. Everyone else is unrestricted.
 const projectDeptCode = "PJ"
 
 // projectScopeSQL returns a boolean SQL condition that limits rows to the projects the user may see.
@@ -41,11 +42,12 @@ func projectScopeCore(userParam, projectCol, ownExpr string, warehouseVisible, h
 	whHide := ""
 	if warehouseVisible {
 		whExempt = `
-			   OR NULLIF(sp.warehouse_code, '') IS NOT NULL`
+			   OR (NULLIF(sp.warehouse_code, '') IS NOT NULL AND NOT ` + siteRoleSQL(userParam) + `)`
 	} else if hideWarehouse {
-		whHide = ` AND NULLIF(sp.warehouse_code, '') IS NULL AND sp.project_code NOT LIKE '%-WH-%'`
+		whHide = ` AND (` + siteRoleSQL(userParam) + ` OR (NULLIF(sp.warehouse_code, '') IS NULL AND sp.project_code NOT LIKE '%-WH-%'))`
 	}
-	s := `(NOT EXISTS (SELECT 1 FROM users su WHERE su.id = ` + userParam + ` AND su.dept_code = '` + projectDeptCode + `')
+	s := `(NOT (EXISTS (SELECT 1 FROM users su WHERE su.id = ` + userParam + ` AND su.dept_code = '` + projectDeptCode + `')
+			OR ` + siteRoleSQL(userParam) + `)
 		OR EXISTS (SELECT 1 FROM user_roles sur JOIN roles sr ON sr.id = sur.role_id
 		           WHERE sur.user_id = ` + userParam + ` AND sr.role_code IN ('ADMIN_CENTER', 'ROLE_B', 'ROLE_D', 'ROLE_E', 'ROLE_MD'))
 		OR ` + projectCol + ` IN (SELECT sp.project_code FROM project sp

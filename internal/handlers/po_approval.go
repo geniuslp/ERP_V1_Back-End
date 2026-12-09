@@ -413,6 +413,9 @@ func (h *POApprovalHandler) Approve(c *fiber.Ctx) error {
 	}
 
 
+	if err := requireWithinLimit(context.Background(), h.db, "PO", id, &middleware.GetClaims(c).UserID); err != nil {
+		return err
+	}
 	var actorID *int64
 	if cl := middleware.GetClaims(c); cl != nil {
 		actorID = &cl.UserID

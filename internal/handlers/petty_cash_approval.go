@@ -102,6 +102,8 @@ func (h *PettyCashHandler) approvalDecide(c *fiber.Ctx, action string) error {
 	newStatus := "APPROVED"
 	if action == "REJECT" {
 		newStatus = "REJECTED"
+	} else if err := requireWithinLimit(ctx, tx, "PETTY_CASH", id, &claims.UserID); err != nil {
+		return err
 	}
 
 	if _, err := tx.Exec(ctx, `

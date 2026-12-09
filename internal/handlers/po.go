@@ -1560,6 +1560,9 @@ func (h *POHandler) createPOTx(ctx context.Context, userID int64, req models.Cre
 		return 0, "", nil, 0, 0, 0, fiber.NewError(fiber.StatusInternalServerError, "audit log error: "+err.Error())
 	}
 
+	if err := requirePendingWithinLimit(ctx, tx, "PO", poID); err != nil {
+		return 0, "", nil, 0, 0, 0, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return 0, "", nil, 0, 0, 0, err
 	}
@@ -2110,6 +2113,9 @@ func (h *POHandler) Update(c *fiber.Ctx) error {
 		return fiber.NewError(fiber.StatusInternalServerError, "audit log error: "+err.Error())
 	}
 
+	if err := requirePendingWithinLimit(ctx, tx, "PO", int64(poID)); err != nil {
+		return err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
@@ -2163,6 +2169,13 @@ func (h *POHandler) Approve(c *fiber.Ctx) error {
 	newStatus := "APPROVED"
 	if req.Action == "REJECT" {
 		newStatus = "REJECTED"
+	}
+	if newStatus == "APPROVED" {
+		if poID, perr := strconv.ParseInt(id, 10, 64); perr == nil {
+			if err := requireWithinLimit(context.Background(), h.db, "PO", poID, &claims.UserID); err != nil {
+				return err
+			}
+		}
 	}
 
 	tx, _ := h.db.Begin(context.Background())
@@ -2727,6 +2740,9 @@ func (h *POHandler) EditApprovedPO(c *fiber.Ctx) error {
 		return fiber.NewError(fiber.StatusInternalServerError, "no existing approval_request found for this PO — cannot reopen approval without a guessed approver")
 	}
 
+	if err := requirePendingWithinLimit(ctx, tx, "PO", int64(poID)); err != nil {
+		return err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
@@ -3009,6 +3025,9 @@ func (h *POHandler) AddLines(c *fiber.Ctx) error {
 		return err
 	}
 
+	if err := requirePendingWithinLimit(ctx, tx, "PO", int64(poID)); err != nil {
+		return err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
