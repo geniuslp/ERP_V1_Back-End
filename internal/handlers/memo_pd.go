@@ -152,6 +152,12 @@ const memoPDGoodsReceivedSQL = `
 	   AND NOT EXISTS (SELECT 1 FROM fn_memo_pd_po_ids($1) x JOIN purchase_order po ON po.id = x.po_id
 	                    WHERE po.status_receive IS DISTINCT FROM 'RECEIVED')`
 
+// memoPDIcCompleteSQL ($1 = memo_pd.id): block 3 is saved for every METAL row (Qty ที่เบิกใช้ + Scrap Qty; the note is
+// optional). From then on it is final and cannot be edited again.
+const memoPDIcCompleteSQL = `
+	SELECT NOT EXISTS (SELECT 1 FROM memo_pd_item
+	                    WHERE memo_pd_id = $1 AND item_type = 'METAL' AND (used_qty IS NULL OR scrap_qty IS NULL))`
+
 func (h *MemoPDHandler) load(ctx context.Context, id, userID int64) (*memoPD, error) {
 	var m memoPD
 	err := h.db.QueryRow(ctx, memoPDSelectSQL+` WHERE m.id = $1 AND `+memoPDScopeSQL("$2::bigint"), id, userID).Scan(
@@ -205,6 +211,13 @@ func (h *MemoPDHandler) load(ctx context.Context, id, userID int64) (*memoPD, er
 		if err := h.db.QueryRow(ctx, memoPDGoodsReceivedSQL, id).Scan(&m.CanFillIC); err != nil {
 			return nil, err
 		}
+	}
+	if m.CanFillIC {
+		var complete bool
+		if err := h.db.QueryRow(ctx, memoPDIcCompleteSQL, id).Scan(&complete); err != nil {
+			return nil, err
+		}
+		m.CanFillIC = !complete
 	}
 	return &m, nil
 }
@@ -940,7 +953,8 @@ func memoPDLockForDecision(ctx context.Context, tx pgx.Tx, id, userID int64) err
 }
 
 // IcRecord  PUT /memo-pd/:id/ic-record — block 3 of the items (A Qty ที่เบิกใช้, B Scrap Qty, scrap note), filled in by the
-// assigned approver after the goods are received. APPROVED documents only; METAL items only; can be saved again later.
+// assigned approver after the goods are received. APPROVED documents only; METAL items only; may be saved in several rounds,
+// but once every METAL row is filled it is locked (memoPDIcCompleteSQL).
 // Body: {"items":[{"id":<item id>,"used_qty":1,"used_qty_unit":"kg","scrap_qty":0,"scrap_qty_unit":"kg","scrap_actual_unit":"kg","scrap_note":"..."}]}
 // A unit left out falls back to the row's Net Bom unit; a quantity left empty clears its unit.
 func (h *MemoPDHandler) IcRecord(c *fiber.Ctx) error {
@@ -995,6 +1009,13 @@ func (h *MemoPDHandler) IcRecord(c *fiber.Ctx) error {
 	}
 	if !received {
 		return fiber.NewError(fiber.StatusConflict, "ยังรับของไม่ครบ จึงบันทึกการเบิกใช้ไม่ได้")
+	}
+	var complete bool
+	if err := tx.QueryRow(ctx, memoPDIcCompleteSQL, id).Scan(&complete); err != nil {
+		return err
+	}
+	if complete {
+		return fiber.NewError(fiber.StatusConflict, "บันทึกการเบิกใช้ครบแล้ว ไม่สามารถแก้ไขได้")
 	}
 	for _, it := range body.Items {
 		for _, f := range []*float64{it.UsedQty, it.ScrapQty} {
