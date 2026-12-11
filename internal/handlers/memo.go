@@ -211,6 +211,7 @@ func validateMemoJobCode(ctx context.Context, db *pgxpool.Pool, projectCode, job
 // @Param        my_approvals query  string  false  "true = approval-page scope for the JWT user: memos assigned to them (approver_id), legacy NULL-approver memos they can approve by role (approval_config), and memos they already approved/rejected"
 // @Param        exclude_used_by_pr query string false "true = (PR memo panel) hide memos with no available line left; adds total_lines/taken_lines/remaining_lines. A line is taken by a live PR (not CANCELLED, not soft-deleted); a memo linked by a live PR that has no memo_line_id lines (legacy whole-memo link) counts as fully used"
 // @Param        include_used query  string  false  "true = with exclude_used_by_pr, return fully-used memos too (still adds the line counts)"
+// @Param        hide_reduced query  string  false  "true = (status page) leave out memos that were reduced (รายการลดยอด MEMO) until no line has any quantity left"
 // @Param        page         query  int     false  "หน้า (default 1)"
 // @Param        page_size    query  int     false  "จำนวนต่อหน้า (default 20)"
 // @Success      200  {object}  models.PaginatedResponse
@@ -261,6 +262,11 @@ func (h *MemoHandler) List(c *fiber.Ctx) error {
 		where += fmt.Sprintf(" AND m.status = $%d", i)
 		args = append(args, f.Status)
 		i++
+	}
+	// reduced to nothing: at least one reduction recorded and no line with quantity left
+	if f.HideReduced == "true" {
+		where += ` AND NOT (EXISTS (SELECT 1 FROM public.memo_line_reduction mr WHERE mr.memo_id = m.id)
+		              AND NOT EXISTS (SELECT 1 FROM public.memo_line ml WHERE ml.memo_id = m.id AND ml.quantity > 0))`
 	}
 	// Line-level usage (PR memo panel). Only when asked for — every other caller keeps the exact
 	// SQL and response it had before. A line is "taken" by a live PR (not CANCELLED, deleted_at IS
