@@ -1625,6 +1625,7 @@ type MemoListFilter struct {
 	MyApprovals     string `query:"my_approvals"`
 	ExcludeUsedByPR string `query:"exclude_used_by_pr"`
 	IncludeUsed     string `query:"include_used"`
+	HideReduced     string `query:"hide_reduced"` // true = leave out memos whose every line was reduced to 0
 	AllUsers        string `query:"all_users"`
 	Page            int    `query:"page"`
 	PageSize        int    `query:"page_size"`

@@ -2,7 +2,6 @@ package handlers
 
 import (
 	"context"
-	"fmt"
 
 	"erp-api/internal/auth"
 	"erp-api/internal/middleware"
@@ -129,10 +128,6 @@ func pkColumn(docType string) string {
 // @Router       /approval-request/{docType}/{docId}/my-status [get]
 func (h *ApprovalHandler) MyApprovalStatus(c *fiber.Ctx) error {
 	claims := middleware.GetClaims(c)
-	fmt.Println("[DEBUG] docType param:", c.Params("docType"))
-	fmt.Println("[DEBUG] docID param:", c.Params("docId"))
-	fmt.Println("[DEBUG] claims.UserID:", claims.UserID)
-
 	docType := c.Params("docType")
 	docID, err := c.ParamsInt("docId")
 	if err != nil {

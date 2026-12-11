@@ -122,6 +122,22 @@ func (h *NotificationHandler) StartListener() {
 	go h.Hub.Listen(context.Background(), h.cfg.DatabaseURL, h.db)
 }
 
+// StartCalendarReminders writes the 30-days-before-On-site notifications (fn_calendar_reminders, migration 110) at
+// start-up and then every hour. The function remembers what it already reminded, so running it often is harmless.
+func (h *NotificationHandler) StartCalendarReminders() {
+	go func() {
+		for {
+			var n int
+			if err := h.db.QueryRow(context.Background(), `SELECT fn_calendar_reminders()`).Scan(&n); err != nil {
+				log.Printf("calendar reminders (migration 110 applied?): %v", err)
+			} else if n > 0 {
+				log.Printf("calendar reminders: %d PO date(s)", n)
+			}
+			time.Sleep(time.Hour)
+		}
+	}()
+}
+
 // List godoc
 // @Summary      My notifications (newest first)
 // @Tags         Notifications

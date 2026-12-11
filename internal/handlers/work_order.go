@@ -1315,6 +1315,9 @@ func (h *WorkOrderHandler) update(c *fiber.Ctx, editApproved bool) error {
 		}
 	}
 
+	if err := requirePendingWithinLimit(ctx, tx, "WO", id); err != nil {
+		return err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
@@ -1404,6 +1407,9 @@ func (h *WorkOrderHandler) Submit(c *fiber.Ctx) error {
 		return err
 	}
 
+	if err := requirePendingWithinLimit(ctx, tx, "WO", id); err != nil {
+		return err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}

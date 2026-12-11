@@ -229,6 +229,7 @@ func Register(app *fiber.App, db *pgxpool.Pool, cfg *config.Config) {
 	po.Get("/:projectCode/cost-budget-detail/:subgroupId/purchases", poH.CostBudgetDetailPurchases)
 	po.Get("/", poH.List)
 	po.Get("/:id", site.PO(), poH.Get)
+	po.Patch("/:id/flag", site.PO(), poH.SetFlag)
 	po.Get("/:id/receivable-lines", site.PO(), poH.GetReceivableLines)
 	po.Post("/", poH.Create)
 	po.Put("/:id", site.PO(), poH.Update)
@@ -302,6 +303,7 @@ func Register(app *fiber.App, db *pgxpool.Pool, cfg *config.Config) {
 	// Notifications (bell): REST + live WebSocket. The socket authenticates with ?token= (no headers on a browser WS).
 	notificationH := handlers.NewNotificationHandler(db, cfg)
 	notificationH.StartListener()
+	notificationH.StartCalendarReminders()
 	notifications := api.Group("/notifications", jwt)
 	notifications.Get("/", notificationH.List)
 	notifications.Get("/push/public-key", notificationH.PushPublicKey)
@@ -345,6 +347,8 @@ func Register(app *fiber.App, db *pgxpool.Pool, cfg *config.Config) {
 	users.Delete("/:id/signature", middleware.RequireRole("ADMIN_CENTER"), usersH.DeleteSignature)
 	users.Get("/:id/approval-limits", middleware.RequireRole("ADMIN_CENTER"), usersH.GetApprovalLimits)
 	users.Put("/:id/approval-limits", middleware.RequireRole("ADMIN_CENTER"), usersH.UpdateApprovalLimits)
+	users.Get("/:id/warehouses", middleware.RequireRole("ADMIN_CENTER"), usersH.GetWarehouses)
+	users.Put("/:id/warehouses", middleware.RequireRole("ADMIN_CENTER"), usersH.UpdateWarehouses)
 
 	// Material Code Management (unit → group → subgroup → mat_name → spec → brand → material_code)
 	mc := api.Group("/matcode")

@@ -154,6 +154,7 @@ func reconcilePRLineQty(ctx context.Context, tx pgx.Tx, oldLines, newLines []poL
 
 // poListRow is one row of GET /po and GET /po/export (identical fields).
 type poListRow struct {
+	IsFlagged      bool       `json:"is_flagged"` // red "important" flag, see SetFlag
 	POID           int64      `json:"po_id"`
 	PONo           string     `json:"po_no"`
 	PODate         time.Time  `json:"po_date"`
@@ -229,7 +230,7 @@ var poListSelectSQL = `
 		       ` + poPaidAmountSQL + ` AS paid_amount, ` + poPaymentStatusSQL + ` AS payment_status,
 		       ` + poPRRefsSQL + ` AS pr_refs,
 		       po.last_edited_at, leu.full_name AS last_edited_by_name,
-		       po.dept_code, dpt.dept_name
+		       po.dept_code, dpt.dept_name, po.is_flagged
 		FROM purchase_order po
 		LEFT JOIN supplier s ON s.id = po.supplier_id
 		LEFT JOIN project pj ON pj.project_code = po.project_code
@@ -248,6 +249,9 @@ var poListSelectSQL = `
 func buildPOListFilters(c *fiber.Ctx) (string, []any, error) {
 	conditions := []string{"po.deleted_at IS NULL"}
 	var args []any
+	if c.QueryBool("flagged", false) {
+		conditions = append(conditions, "po.is_flagged")
+	}
 	if c.QueryBool("my", false) {
 		claims := middleware.GetClaims(c)
 		if claims == nil {
@@ -332,7 +336,7 @@ func scanPOListRows(rows pgx.Rows) ([]poListRow, error) {
 			&r.CreatedByName, &r.UpdatedByName, &r.ApprovedAt, &r.ApprovedByName, &r.ApproverName,
 			&r.RevisionRound, &r.PRNos, &r.PRIDs, &terms, &r.DepositPaid, &r.Remarks, &r.DiscountAmount,
 			&r.PaidAmount, &r.PaymentStatus, &r.PRRefs, &r.LastEditedAt, &r.LastEditedByName,
-				&r.DeptCode, &r.DeptName); err != nil {
+				&r.DeptCode, &r.DeptName, &r.IsFlagged); err != nil {
 			return nil, err
 		}
 		r.Credit = poCredit(terms)
@@ -404,9 +408,45 @@ func (h *POHandler) List(c *fiber.Ctx) error {
 
 	totalPages := int(total)/size + 1
 	return c.JSON(fiber.Map{
-		"success": true,
-		"data":    models.PaginatedResponse{Data: items, Total: total, Page: page, PageSize: size, TotalPages: totalPages},
+		"success":  true,
+		"data":     models.PaginatedResponse{Data: items, Total: total, Page: page, PageSize: size, TotalPages: totalPages},
+		"can_flag": canFlagMemo(c, h.db), // red flag column: same people as the Memo flag
 	})
+}
+
+// SetFlag godoc
+// @Summary      Set or clear the red flag of a PO (history page)
+// @Tags         Purchase Order
+// @Security     BearerAuth
+// @Accept       json
+// @Produce      json
+// @Param        id    path  int   true  "PO ID"
+// @Param        body  body  object{is_flagged=bool}  true  "is_flagged"
+// @Router       /po/{id}/flag [patch]
+func (h *POHandler) SetFlag(c *fiber.Ctx) error {
+	id, err := c.ParamsInt("id")
+	if err != nil {
+		return fiber.NewError(fiber.StatusBadRequest, "invalid id")
+	}
+	if !canFlagMemo(c, h.db) {
+		return fiber.NewError(fiber.StatusForbidden, "เฉพาะ Supply Chain และผู้ดูแลระบบเท่านั้นที่ติดธงแดงได้")
+	}
+	var req struct {
+		IsFlagged bool `json:"is_flagged"`
+	}
+	if err := c.BodyParser(&req); err != nil {
+		return fiber.NewError(fiber.StatusBadRequest, "invalid request body")
+	}
+	tag, err := h.db.Exec(context.Background(),
+		`UPDATE public.purchase_order SET is_flagged = $1 WHERE id = $2 AND deleted_at IS NULL`, req.IsFlagged, id)
+	if err != nil {
+		log.Printf("po flag id=%d: %v", id, err)
+		return fiber.NewError(fiber.StatusInternalServerError, "บันทึกธงไม่สำเร็จ กรุณาลองใหม่อีกครั้ง")
+	}
+	if tag.RowsAffected() == 0 {
+		return fiber.NewError(fiber.StatusNotFound, "po not found")
+	}
+	return c.JSON(fiber.Map{"success": true, "data": fiber.Map{"id": id, "is_flagged": req.IsFlagged}})
 }
 
 // poHeaderReceivingSQL derives a PO's receiving status from its non-cancelled lines (outer alias po):
@@ -1045,7 +1085,6 @@ func (h *POHandler) resolvePOAutoFields(
 		if err := h.db.QueryRow(ctx, `SELECT status, project_code, requested_by, warehouse_code, job_code, order_type FROM purchase_request WHERE id=$1`, *prID).Scan(&prStatus, &projectCode, &requestedBy, &warehouseCode, &prJobCode, &prOrderType); err != nil {
 			return nil, nil, nil, nil, nil, "", fiber.NewError(fiber.StatusBadRequest, "PR not found")
 		}
-		log.Printf("DEBUG resolvePOAutoFields: prID=%d prOrderType=%q (from DB purchase_request.order_type)", *prID, prOrderType)
 		if prStatus != "COMPLETED" {
 			return nil, nil, nil, nil, nil, "", fiber.NewError(fiber.StatusBadRequest, "PR must be COMPLETED before creating a PO")
 		}
@@ -1314,12 +1353,10 @@ func (h *POHandler) Create(c *fiber.Ctx) error {
 	// overridden, since that's exactly the class of bug that let PO-202609-0003 end up
 	// order_type='stock' while its linked PR was 'cost' (the write below used to ignore
 	// effectiveOrderType and store the raw/defaulted req.OrderType instead).
-	log.Printf("DEBUG PO Create: req.PRID=%v explicitReqOrderType=%q effectiveOrderType=%q", req.PRID, explicitReqOrderType, effectiveOrderType)
 	if req.PRID != nil && explicitReqOrderType != "" && explicitReqOrderType != effectiveOrderType {
 		return fiber.NewError(fiber.StatusBadRequest, fmt.Sprintf("order_type (%s) ไม่ตรงกับ PR ต้นทาง (%s)", explicitReqOrderType, effectiveOrderType))
 	}
 	req.OrderType = effectiveOrderType
-	log.Printf("DEBUG PO Create: req.OrderType after override=%q", req.OrderType)
 	// warehouse_code is required only when the effective order type is 'stock' —
 	// GoodsReceiptHandler.Receive hard-requires it to resolve stock_inventory's location for
 	// warehouse-bound purchases, so a stock PO created without one is a receiving dead-end
@@ -1441,7 +1478,6 @@ func (h *POHandler) createPOTx(ctx context.Context, userID int64, req models.Cre
 	totalAmount, vatAmount, netAmount = tot.total, tot.vat, tot.net
 	discountAmount, whtAmount := tot.discount, tot.wht
 
-	log.Printf("DEBUG createPOTx: about to INSERT with req.OrderType=%q req.PRID=%v", req.OrderType, req.PRID)
 	err = tx.QueryRow(ctx, `
 		INSERT INTO purchase_order
 		  (po_no, po_date, supplier_id, pr_id, rfq_id, location_text, warehouse_code, project_code, requested_by, approver_id, ref, currency,

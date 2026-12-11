@@ -11,9 +11,33 @@ import (
 
 // Users of the Project department (departments.dept_code = projectDeptCode) only see the projects they are
 // responsible for (project_responsible_person) or involved in (project_related_person), and the documents of those
-// projects. Holders of the site role (siteRoleCode, "SC หน้างาน") are restricted the same way, and for them a warehouse
-// project is visible only when they are listed in it. Everyone else is unrestricted.
+// projects. "Supply Chain Project" users (siteUserSQL) are restricted the same way. Everyone else sees every
+// project. On top of that, any user who has warehouses picked (user_warehouse) sees only those warehouses' projects
+// among the warehouse projects (see warehouseProjectSQL).
 const projectDeptCode = "PJ"
+
+// warehouseRestrictedSQL: does the user have warehouses picked (and is not Board, admin or Finance)? Finance = the
+// department FN, or any role of it.
+func warehouseRestrictedSQL(userParam string) string {
+	return `EXISTS (SELECT 1 FROM user_warehouse wr WHERE wr.user_id = ` + userParam + `) AND NOT EXISTS (
+		SELECT 1 FROM user_roles wur JOIN roles wro ON wro.id = wur.role_id
+		 WHERE wur.user_id = ` + userParam + `
+		   AND (wro.role_code IN ('ADMIN_CENTER', 'ROLE_B', 'ROLE_D', 'ROLE_E', 'ROLE_MD') OR wro.dept_code = 'FN'))
+		AND NOT EXISTS (SELECT 1 FROM users wfu WHERE wfu.id = ` + userParam + ` AND wfu.dept_code = 'FN')`
+}
+
+// warehouseAllowedSQL: may the user see warehouse warehouseCol?
+func warehouseAllowedSQL(userParam, warehouseCol string) string {
+	return `(NOT (` + warehouseRestrictedSQL(userParam) + `) OR ` + warehouseCol + ` IN
+		(SELECT wa.warehouse_code FROM user_warehouse wa WHERE wa.user_id = ` + userParam + `))`
+}
+
+// warehouseProjectSQL is false only for the warehouse project of a warehouse the user may not see.
+func warehouseProjectSQL(userParam, projectCol string) string {
+	return `NOT (` + warehouseRestrictedSQL(userParam) + ` AND COALESCE(` + projectCol + ` IN (
+		SELECT wp.project_code FROM project wp WHERE NULLIF(wp.warehouse_code, '') IS NOT NULL AND wp.warehouse_code NOT IN
+			(SELECT wm.warehouse_code FROM user_warehouse wm WHERE wm.user_id = ` + userParam + `)), false))`
+}
 
 // projectScopeSQL returns a boolean SQL condition that limits rows to the projects the user may see.
 //   - userParam: the placeholder holding the user id, e.g. "$3" (the caller appends claims.UserID to its args)
@@ -42,21 +66,23 @@ func projectScopeCore(userParam, projectCol, ownExpr string, warehouseVisible, h
 	whHide := ""
 	if warehouseVisible {
 		whExempt = `
-			   OR (NULLIF(sp.warehouse_code, '') IS NOT NULL AND NOT ` + siteRoleSQL(userParam) + `)`
+			   OR (NULLIF(sp.warehouse_code, '') IS NOT NULL AND NOT ` + siteUserSQL(userParam) + `)`
 	} else if hideWarehouse {
-		whHide = ` AND (` + siteRoleSQL(userParam) + ` OR (NULLIF(sp.warehouse_code, '') IS NULL AND sp.project_code NOT LIKE '%-WH-%'))`
+		whHide = ` AND (` + siteUserSQL(userParam) + ` OR (NULLIF(sp.warehouse_code, '') IS NULL AND sp.project_code NOT LIKE '%-WH-%'))`
 	}
-	s := `(NOT (EXISTS (SELECT 1 FROM users su WHERE su.id = ` + userParam + ` AND su.dept_code = '` + projectDeptCode + `')
-			OR ` + siteRoleSQL(userParam) + `)
+	s := `((NOT (EXISTS (SELECT 1 FROM users su WHERE su.id = ` + userParam + ` AND su.dept_code = '` + projectDeptCode + `')
+			OR ` + siteUserSQL(userParam) + `)
 		OR EXISTS (SELECT 1 FROM user_roles sur JOIN roles sr ON sr.id = sur.role_id
 		           WHERE sur.user_id = ` + userParam + ` AND sr.role_code IN ('ADMIN_CENTER', 'ROLE_B', 'ROLE_D', 'ROLE_E', 'ROLE_MD'))
 		OR ` + projectCol + ` IN (SELECT sp.project_code FROM project sp
 			WHERE (EXISTS (SELECT 1 FROM project_responsible_person spa WHERE spa.project_id = sp.id AND spa.user_id = ` + userParam + `)
-			   OR EXISTS (SELECT 1 FROM project_related_person spb WHERE spb.project_id = sp.id AND spb.user_id = ` + userParam + `)` + whExempt + `)` + whHide + `)`
+			   OR EXISTS (SELECT 1 FROM project_related_person spb WHERE spb.project_id = sp.id AND spb.user_id = ` + userParam + `)` + whExempt + `
+			   OR (NULLIF(sp.warehouse_code, '') IS NOT NULL AND ` + siteUserSQL(userParam) + `))` + whHide + `))
+		AND ` + warehouseProjectSQL(userParam, projectCol) + `)`
 	if ownExpr != "" {
 		s += ` OR ` + ownExpr
 	}
-	return s + `)`
+	return `(` + s + `)`
 }
 
 // searchUserID is the JWT user id of the request (0 when absent, which projectScopeSQL treats as unrestricted).

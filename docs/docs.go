@@ -9835,6 +9835,12 @@ const docTemplate = `{
                         "in": "query"
                     },
                     {
+                        "type": "string",
+                        "description": "true = (status page) leave out memos that were reduced (รายการลดยอด MEMO) until no line has any quantity left",
+                        "name": "hide_reduced",
+                        "in": "query"
+                    },
+                    {
                         "type": "integer",
                         "description": "หน้า (default 1)",
                         "name": "page",
@@ -12262,6 +12268,49 @@ const docTemplate = `{
                         }
                     }
                 }
+            }
+        },
+        "/po/{id}/flag": {
+            "patch": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Purchase Order"
+                ],
+                "summary": "Set or clear the red flag of a PO (history page)",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "PO ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "is_flagged",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "type": "object",
+                            "properties": {
+                                "is_flagged": {
+                                    "type": "boolean"
+                                }
+                            }
+                        }
+                    }
+                ],
+                "responses": {}
             }
         },
         "/po/{id}/lines": {
@@ -16339,7 +16388,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "One row per doc type (PO, PETTY_CASH) that has been set. A missing doc type means 0; max_amount null means unlimited.",
+                "description": "One row per doc type (PO, PETTY_CASH, WO) that has been set. A missing doc type means 0; max_amount null means unlimited.",
                 "produces": [
                     "application/json"
                 ],
@@ -16371,7 +16420,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Upserts the sent doc types (PO, PETTY_CASH); max_amount 0 = cannot approve, null = unlimited.",
+                "description": "Upserts the sent doc types (PO, PETTY_CASH, WO); max_amount 0 = cannot approve, null = unlimited.",
                 "consumes": [
                     "application/json"
                 ],
@@ -16649,6 +16698,80 @@ const docTemplate = `{
                     },
                     "404": {
                         "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/fiber.Map"
+                        }
+                    }
+                }
+            }
+        },
+        "/users/{id}/warehouses": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Users"
+                ],
+                "summary": "Warehouses a user is stationed at, and the Supply Chain Project tick",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "User ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/fiber.Map"
+                        }
+                    }
+                }
+            },
+            "put": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Replaces the whole list; an empty list removes all. is_sc_project is left as is when omitted.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Users"
+                ],
+                "summary": "Set the warehouses a user is stationed at",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "User ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/fiber.Map"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
                         "schema": {
                             "$ref": "#/definitions/fiber.Map"
                         }

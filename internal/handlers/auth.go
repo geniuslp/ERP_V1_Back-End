@@ -63,13 +63,6 @@ func (h *AuthHandler) Login(c *fiber.Ctx) error {
 		return fiber.NewError(fiber.StatusUnauthorized, "account is disabled")
 	}
 
-	log.Println("hash from db:", user.PasswordHash)
-
-	result := auth.CheckPassword(user.PasswordHash, req.Password)
-	log.Println("hash:", user.PasswordHash)
-	log.Println("password:", req.Password)
-	log.Println("check result:", result)
-
 	if !auth.CheckPassword(user.PasswordHash, req.Password) {
 		return fiber.NewError(fiber.StatusUnauthorized, "invalid credentials")
 	}

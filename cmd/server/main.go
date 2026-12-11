@@ -68,10 +68,6 @@ func main() {
 
 	routes.Register(app, db, cfg)
 
-	for _, r := range app.GetRoutes() {
-		log.Printf("Route: %s %s", r.Method, r.Path)
-	}
-
 	log.Printf("🚀 ERP API starting on port %s", cfg.Port)
 	log.Printf("📚 Swagger UI: http://localhost:%s/swagger/index.html", cfg.Port)
 	log.Fatal(app.Listen(":" + cfg.Port))

@@ -725,7 +725,6 @@ func (h *MasterHandler) GetAllMaterial(c *fiber.Ctx) error {
 			&m.CostCode, &m.CostSubgroupName, &m.CostSubgroupID, &m.StockOnHand)
 		items = append(items, m)
 	}
-	log.Println("checkdata", items)
 	totalPages := (total + pageSize - 1) / pageSize
 	return c.JSON(fiber.Map{
 		"success":    true,
@@ -1504,12 +1503,13 @@ func (h *MasterHandler) ListWarehouses(c *fiber.Ctx) error {
 		FROM warehouse
 		WHERE ($1 = '' OR is_active = $1::bool)
 		  AND ($2 = '' OR warehouse_name ILIKE '%'||$2||'%' OR warehouse_code ILIKE '%'||$2||'%')
-		ORDER BY warehouse_name`, isActive, search)
+		  AND `+warehouseAllowedSQL("$3::bigint", "warehouse_code")+`
+		ORDER BY warehouse_name`, isActive, search, searchUserID(c))
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-	var items []models.Warehouse
+	items := []models.Warehouse{}
 	for rows.Next() {
 		var w models.Warehouse
 		rows.Scan(&w.WarehouseCode, &w.WarehouseName, &w.Address, &w.IsActive, &w.CreatedAt)
@@ -1961,15 +1961,9 @@ func (h *MasterHandler) BulkCreateMaterial(c *fiber.Ctx) error {
 
 		matCode := req.GroupCode + req.SubgroupCode + req.MatNameCode + req.SpecCode + req.BrandCode + req.UnitCode
 
-		// ✅ log ตรงนี้เพื่อดูว่า mat_code ไหนซ้ำ
-		log.Printf("row[%d] mat_code=%s spec=%s brand=%s unit=%s",
-			i, matCode, req.SpecCode, req.BrandCode, req.UnitCode)
-
 		rows = append(rows, matRow{matCode, groupID, subgroupID, matNameID, specID, brandID, unitID,
 			req.GroupCode, req.SubgroupCode, req.MatNameCode, req.SpecCode, req.BrandCode, req.UnitCode, i})
 	}
-
-	log.Printf("✅ total rows before dedup: %d", len(rows))
 
 	// ── Build slices + dedup ──────────────────────────────────────────────
 	seen := map[string]bool{}
@@ -1997,8 +1991,6 @@ func (h *MasterHandler) BulkCreateMaterial(c *fiber.Ctx) error {
 		brandIDs = append(brandIDs, r.brandID)
 		unitIDs = append(unitIDs, r.unitID)
 	}
-
-	log.Printf("✅ total rows after dedup: %d", len(matCodes))
 
 	// ── Bulk upsert ───────────────────────────────────────────────────────
 	if _, err = tx.Exec(ctx, `

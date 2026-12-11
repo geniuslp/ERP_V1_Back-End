@@ -11,21 +11,29 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// Approval limits per user (approval_limit, migration 104) for PO and petty cash. The amount compared is before VAT and
-// before withholding tax. No row or 0 = the user cannot approve; max_amount NULL = unlimited. A limit never grants
+// Approval limits per user (approval_limit, migrations 104 and 106) for PO, petty cash and WO. The amount compared is
+// before VAT and before withholding tax (WO: the contract value). No row or 0 = the user cannot approve; max_amount NULL = unlimited. A limit never grants
 // approval by itself: the user must also be an approver in the Approval Matrix (see eligibleApproverCond).
 
 type limitQuerier interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }
 
-var approvalLimitTables = map[string]string{"PO": "purchase_order", "PETTY_CASH": "petty_cash_requisition"}
+var approvalLimitTables = map[string]string{"PO": "purchase_order", "PETTY_CASH": "petty_cash_requisition", "WO": "work_order"}
+
+// approvalLimitAmountSQL is the amount of a document (alias d) that is compared with the limit.
+func approvalLimitAmountSQL(docType string) string {
+	if docType == "WO" {
+		return "COALESCE(d.contract_amount,0)"
+	}
+	return "COALESCE(d.net_amount,0) - COALESCE(d.vat_amount,0) + COALESCE(d.wht_amount,0)"
+}
 
 const msgOverApprovalLimit = "ยอดเอกสาร (ก่อน VAT) เกินวงเงินอนุมัติของผู้อนุมัติ กรุณาเลือกผู้อนุมัติท่านอื่น"
 
 // withinLimitSQL: may user userParam approve amountParam of docParam? Always true for doc types without limits.
 func withinLimitSQL(userParam, docParam, amountParam string) string {
-	return `(` + docParam + ` NOT IN ('PO','PETTY_CASH') OR EXISTS (SELECT 1 FROM approval_limit al
+	return `(` + docParam + ` NOT IN ('PO','PETTY_CASH','WO') OR EXISTS (SELECT 1 FROM approval_limit al
 		WHERE al.user_id = ` + userParam + ` AND al.doc_type = ` + docParam + `
 		  AND (al.max_amount IS NULL OR (al.max_amount > 0 AND ` + amountParam + ` <= al.max_amount))))`
 }
@@ -38,8 +46,7 @@ func documentWithinLimit(ctx context.Context, q limitQuerier, docType string, do
 		return true, nil
 	}
 	var within bool
-	err := q.QueryRow(ctx, `SELECT `+withinLimitSQL("$1::bigint", "$2::varchar",
-		"COALESCE(d.net_amount,0) - COALESCE(d.vat_amount,0) + COALESCE(d.wht_amount,0)")+`
+	err := q.QueryRow(ctx, `SELECT `+withinLimitSQL("$1::bigint", "$2::varchar", approvalLimitAmountSQL(docType))+`
 		FROM `+table+` d WHERE d.id = $3`,
 		*approverID, docType, docID).Scan(&within)
 	if err == pgx.ErrNoRows {
@@ -90,7 +97,7 @@ type userApprovalLimit struct {
 
 // GetApprovalLimits godoc
 // @Summary      Approval limits of a user
-// @Description  One row per doc type (PO, PETTY_CASH) that has been set. A missing doc type means 0; max_amount null means unlimited.
+// @Description  One row per doc type (PO, PETTY_CASH, WO) that has been set. A missing doc type means 0; max_amount null means unlimited.
 // @Tags         Users
 // @Security     BearerAuth
 // @Produce      json
@@ -123,7 +130,7 @@ func (h *UsersHandler) GetApprovalLimits(c *fiber.Ctx) error {
 
 // UpdateApprovalLimits godoc
 // @Summary      Set the approval limits of a user
-// @Description  Upserts the sent doc types (PO, PETTY_CASH); max_amount 0 = cannot approve, null = unlimited.
+// @Description  Upserts the sent doc types (PO, PETTY_CASH, WO); max_amount 0 = cannot approve, null = unlimited.
 // @Tags         Users
 // @Security     BearerAuth
 // @Accept       json

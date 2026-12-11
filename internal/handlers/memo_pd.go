@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"os"
 	"path/filepath"
@@ -88,6 +89,7 @@ type memoPD struct {
 	ProjectName         *string            `json:"project_name"`
 	JobCode             *string            `json:"job_code"`
 	DeliveryPlace       *string            `json:"delivery_place"`
+	JobRef              *string            `json:"job_ref"` // "Job" typed by the user (migration 111)
 	ReceivedDrawingDate *string            `json:"received_drawing_date"`
 	NeedDate            *string            `json:"need_date"`
 	SiteDeliveryDate    *string            `json:"site_delivery_date"`
@@ -108,12 +110,13 @@ type memoPD struct {
 	CanDelete           bool               `json:"can_delete"` // creator only
 	RequestedByUsername *string            `json:"requested_by_username"` // login ID: the signature on the prints
 	ApproverUsername    *string            `json:"approver_username"`
+	Progress            string             `json:"progress,omitempty"` // list only, APPROVED documents: see setProgress
 	Items               []memoPDItem       `json:"items,omitempty"`
 	Attachments         []memoPDAttachment `json:"attachments,omitempty"`
 }
 
 const memoPDSelectSQL = `
-	SELECT m.id, m.memo_pd_no, m.project_code, p.project_name, m.job_code, m.delivery_place,
+	SELECT m.id, m.memo_pd_no, m.project_code, p.project_name, m.job_code, m.delivery_place, m.job_ref,
 	       m.received_drawing_date::text, m.need_date::text, m.site_delivery_date::text,
 	       m.requested_by, COALESCE(NULLIF(u.full_name, ''), u.username), m.approver_id,
 	       COALESCE(NULLIF(au.full_name, ''), au.username), m.remark, m.status, m.submitted_at, m.created_at, m.approved_at, m.reject_reason,
@@ -158,10 +161,49 @@ const memoPDIcCompleteSQL = `
 	SELECT NOT EXISTS (SELECT 1 FROM memo_pd_item
 	                    WHERE memo_pd_id = $1 AND item_type = 'METAL' AND (used_qty IS NULL OR scrap_qty IS NULL))`
 
+// setProgress fills Progress of the APPROVED rows: APPROVED (goods not all in yet), RECEIVED (every PO received,
+// block 3 still to be recorded) or DONE (received and block 3 recorded; a document without METAL rows is DONE once received).
+func (h *MemoPDHandler) setProgress(ctx context.Context, list []memoPD) error {
+	byID := map[int64]*memoPD{}
+	ids := []int64{}
+	for i := range list {
+		if list[i].Status == "APPROVED" {
+			byID[list[i].ID] = &list[i]
+			ids = append(ids, list[i].ID)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	perRow := func(sql string) string { return "(" + strings.ReplaceAll(sql, "$1", "mp.id") + ")" }
+	rows, err := h.db.Query(ctx, `SELECT mp.id, `+perRow(memoPDGoodsReceivedSQL)+`, `+perRow(memoPDIcCompleteSQL)+`
+		FROM unnest($1::bigint[]) AS mp(id)`, ids)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var received, recorded bool
+		if err := rows.Scan(&id, &received, &recorded); err != nil {
+			return err
+		}
+		switch {
+		case received && recorded:
+			byID[id].Progress = "DONE"
+		case received:
+			byID[id].Progress = "RECEIVED"
+		default:
+			byID[id].Progress = "APPROVED"
+		}
+	}
+	return rows.Err()
+}
+
 func (h *MemoPDHandler) load(ctx context.Context, id, userID int64) (*memoPD, error) {
 	var m memoPD
 	err := h.db.QueryRow(ctx, memoPDSelectSQL+` WHERE m.id = $1 AND `+memoPDScopeSQL("$2::bigint"), id, userID).Scan(
-		&m.ID, &m.MemoPDNo, &m.ProjectCode, &m.ProjectName, &m.JobCode, &m.DeliveryPlace,
+		&m.ID, &m.MemoPDNo, &m.ProjectCode, &m.ProjectName, &m.JobCode, &m.DeliveryPlace, &m.JobRef,
 		&m.ReceivedDrawingDate, &m.NeedDate, &m.SiteDeliveryDate,
 		&m.RequestedBy, &m.RequestedByName, &m.ApproverID, &m.ApproverName, &m.Remark, &m.Status, &m.SubmittedAt, &m.CreatedAt, &m.ApprovedAt, &m.RejectReason, &m.RequestedByUsername, &m.ApproverUsername)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -259,6 +301,7 @@ type memoPDPayload struct {
 	ProjectCode         string       `json:"project_code"`
 	JobCode             *string      `json:"job_code"`
 	DeliveryPlace       *string      `json:"delivery_place"`
+	JobRef              *string      `json:"job_ref"`
 	ReceivedDrawingDate *string      `json:"received_drawing_date"`
 	NeedDate            *string      `json:"need_date"`
 	SiteDeliveryDate    *string      `json:"site_delivery_date"`
@@ -304,6 +347,9 @@ func (p *memoPDPayload) validate() error {
 	submit := p.Action == "submit"
 	p.ProjectCode = strings.TrimSpace(p.ProjectCode)
 	p.JobCode, p.DeliveryPlace, p.Remark = trimPtr(p.JobCode), trimPtr(p.DeliveryPlace), trimPtr(p.Remark)
+	if p.JobRef = trimPtr(p.JobRef); p.JobRef != nil && utf8.RuneCountInString(*p.JobRef) > 100 {
+		return fiber.NewError(fiber.StatusBadRequest, "Job ยาวเกิน 100 ตัวอักษร")
+	}
 	p.ReceivedDrawingDate, p.NeedDate, p.SiteDeliveryDate = trimPtr(p.ReceivedDrawingDate), trimPtr(p.NeedDate), trimPtr(p.SiteDeliveryDate)
 	if p.ApproverID != nil && *p.ApproverID <= 0 {
 		p.ApproverID = nil
@@ -571,11 +617,11 @@ func (h *MemoPDHandler) Create(c *fiber.Ctx) error {
 	var id int64
 	if err := tx.QueryRow(ctx, `
 		INSERT INTO memo_pd (memo_pd_no, project_code, job_code, delivery_place, received_drawing_date, need_date, site_delivery_date,
-		                     requested_by, approver_id, remark, status, submitted_at, updated_by)
-		VALUES ($1,$2,$3,$4,$5::date,$6::date,$7::date,$8,$9,$10,$11::varchar, CASE WHEN $11::varchar <> 'DRAFT' THEN now() END, $8)
+		                     requested_by, approver_id, remark, status, submitted_at, updated_by, job_ref)
+		VALUES ($1,$2,$3,$4,$5::date,$6::date,$7::date,$8,$9,$10,$11::varchar, CASE WHEN $11::varchar <> 'DRAFT' THEN now() END, $8, $12)
 		RETURNING id`,
 		formatMemoPDNo(now, seq), p.ProjectCode, p.JobCode, p.DeliveryPlace, p.ReceivedDrawingDate, p.NeedDate, p.SiteDeliveryDate,
-		claims.UserID, p.ApproverID, p.Remark, status).Scan(&id); err != nil {
+		claims.UserID, p.ApproverID, p.Remark, status, p.JobRef).Scan(&id); err != nil {
 		return err
 	}
 	if err := h.writeItems(ctx, tx, id, p.Items); err != nil {
@@ -674,11 +720,11 @@ func (h *MemoPDHandler) Update(c *fiber.Ctx) error {
 	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE memo_pd SET project_code=$1, job_code=$2, delivery_place=$3, received_drawing_date=$4::date, need_date=$5::date,
-		       site_delivery_date=$6::date, approver_id=$7, remark=$8, status=$9::varchar, updated_at=now(), updated_by=$10,
+		       site_delivery_date=$6::date, approver_id=$7, remark=$8, status=$9::varchar, updated_at=now(), updated_by=$10, job_ref=$12,
 		       submitted_at = CASE WHEN $9::varchar <> 'DRAFT' AND submitted_at IS NULL THEN now() ELSE submitted_at END
 		WHERE id=$11`,
 		p.ProjectCode, p.JobCode, p.DeliveryPlace, p.ReceivedDrawingDate, p.NeedDate, p.SiteDeliveryDate,
-		p.ApproverID, p.Remark, newStatus, claims.UserID, id); err != nil {
+		p.ApproverID, p.Remark, newStatus, claims.UserID, id, p.JobRef); err != nil {
 		return err
 	}
 	if err := h.writeItems(ctx, tx, id, p.Items); err != nil {
@@ -756,7 +802,7 @@ func (h *MemoPDHandler) list(c *fiber.Ctx, approvalOnly bool) error {
 	list := []memoPD{}
 	for rows.Next() {
 		var m memoPD
-		if err := rows.Scan(&m.ID, &m.MemoPDNo, &m.ProjectCode, &m.ProjectName, &m.JobCode, &m.DeliveryPlace,
+		if err := rows.Scan(&m.ID, &m.MemoPDNo, &m.ProjectCode, &m.ProjectName, &m.JobCode, &m.DeliveryPlace, &m.JobRef,
 			&m.ReceivedDrawingDate, &m.NeedDate, &m.SiteDeliveryDate,
 			&m.RequestedBy, &m.RequestedByName, &m.ApproverID, &m.ApproverName, &m.Remark, &m.Status, &m.SubmittedAt, &m.CreatedAt, &m.ApprovedAt, &m.RejectReason, &m.RequestedByUsername, &m.ApproverUsername); err != nil {
 			return err
@@ -766,6 +812,10 @@ func (h *MemoPDHandler) list(c *fiber.Ctx, approvalOnly bool) error {
 	}
 	if err := rows.Err(); err != nil {
 		return err
+	}
+	if err := h.setProgress(ctx, list); err != nil {
+		log.Printf("memo pd list progress: %v", err)
+		return fiber.NewError(fiber.StatusInternalServerError, "ไม่สามารถโหลดสถานะความคืบหน้าได้ กรุณาลองใหม่อีกครั้ง")
 	}
 	return c.JSON(fiber.Map{"success": true, "data": list, "total": total, "page": page, "limit": limit})
 }

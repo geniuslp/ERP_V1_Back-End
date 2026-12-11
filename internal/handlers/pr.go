@@ -86,8 +86,6 @@ func validateMatCodesExist(ctx context.Context, db *pgxpool.Pool, matCodes []str
 // @Success      200  {object}  models.PaginatedResponse
 // @Router       /pr [get]
 func (h *PRHandler) List(c *fiber.Ctx) error {
-	log.Println("✅ List handler called")
-
 	page := max(c.QueryInt("page", 1), 1)
 	size := min(c.QueryInt("page_size", 20), 100)
 	offset := (page - 1) * size

@@ -675,6 +675,12 @@ func (h *PettyCashHandler) List(c *fiber.Ctx) error {
 		where += " AND " + pcPaymentStatusSQL + " <> 'PAID'"
 	}
 
+	if uid := searchUserID(c); uid != 0 {
+		where += " AND " + pettyCashScopeSQL(fmt.Sprintf("$%d::bigint", i))
+		args = append(args, uid)
+		i++
+	}
+
 	ctx := context.Background()
 
 	var total int64

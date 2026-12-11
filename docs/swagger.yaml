@@ -10198,6 +10198,11 @@ paths:
         in: query
         name: include_used
         type: string
+      - description: true = (status page) leave out memos that were reduced (รายการลดยอด
+          MEMO) until no line has any quantity left
+        in: query
+        name: hide_reduced
+        type: string
       - description: หน้า (default 1)
         in: query
         name: page
@@ -11484,6 +11489,33 @@ paths:
       security:
       - BearerAuth: []
       summary: Edit an already-approved PO (requires reason, triggers re-approval)
+      tags:
+      - Purchase Order
+  /po/{id}/flag:
+    patch:
+      consumes:
+      - application/json
+      parameters:
+      - description: PO ID
+        in: path
+        name: id
+        required: true
+        type: integer
+      - description: is_flagged
+        in: body
+        name: body
+        required: true
+        schema:
+          properties:
+            is_flagged:
+              type: boolean
+          type: object
+      produces:
+      - application/json
+      responses: {}
+      security:
+      - BearerAuth: []
+      summary: Set or clear the red flag of a PO (history page)
       tags:
       - Purchase Order
   /po/{id}/lines:
@@ -14609,8 +14641,8 @@ paths:
       - Users
   /users/{id}/approval-limits:
     get:
-      description: One row per doc type (PO, PETTY_CASH) that has been set. A missing
-        doc type means 0; max_amount null means unlimited.
+      description: One row per doc type (PO, PETTY_CASH, WO) that has been set. A
+        missing doc type means 0; max_amount null means unlimited.
       parameters:
       - description: User ID
         in: path
@@ -14632,8 +14664,8 @@ paths:
     put:
       consumes:
       - application/json
-      description: Upserts the sent doc types (PO, PETTY_CASH); max_amount 0 = cannot
-        approve, null = unlimited.
+      description: Upserts the sent doc types (PO, PETTY_CASH, WO); max_amount 0 =
+        cannot approve, null = unlimited.
       parameters:
       - description: User ID
         in: path
@@ -14819,6 +14851,53 @@ paths:
       security:
       - BearerAuth: []
       summary: Upload/replace a user's signature image
+      tags:
+      - Users
+  /users/{id}/warehouses:
+    get:
+      parameters:
+      - description: User ID
+        in: path
+        name: id
+        required: true
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/fiber.Map'
+      security:
+      - BearerAuth: []
+      summary: Warehouses a user is stationed at, and the Supply Chain Project tick
+      tags:
+      - Users
+    put:
+      consumes:
+      - application/json
+      description: Replaces the whole list; an empty list removes all. is_sc_project
+        is left as is when omitted.
+      parameters:
+      - description: User ID
+        in: path
+        name: id
+        required: true
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/fiber.Map'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/fiber.Map'
+      security:
+      - BearerAuth: []
+      summary: Set the warehouses a user is stationed at
       tags:
       - Users
   /users/allUser:
