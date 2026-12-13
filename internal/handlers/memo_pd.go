@@ -71,6 +71,8 @@ type memoPDItem struct {
 	UsedQtyUnit  *string  `json:"used_qty_unit"`  // kg | m, written by IcRecord only (migration 101)
 	ScrapQtyUnit *string  `json:"scrap_qty_unit"` // kg | m, written by IcRecord only (migration 101)
 	ScrapActualUnit *string `json:"scrap_actual_unit"` // unit picked next to % Scrap จริง (migration 101)
+	ScrapSheetPrintedAt *time.Time `json:"scrap_sheet_printed_at"` // when the item went onto a ใบตรวจ Scrap (migration 112); read only
+	Received     bool     `json:"received"` // this item's goods are in: block 3 of this row may be recorded (read only, see memoPDItemReceivedSQL)
 }
 
 type memoPDAttachment struct {
@@ -155,6 +157,34 @@ const memoPDGoodsReceivedSQL = `
 	   AND NOT EXISTS (SELECT 1 FROM fn_memo_pd_po_ids($1) x JOIN purchase_order po ON po.id = x.po_id
 	                    WHERE po.status_receive IS DISTINCT FROM 'RECEIVED')`
 
+// memoPDItemReceivedSQL: boolean expression over a memo_pd_item aliased `i` — the goods of THIS item are in, so its block 3 may be
+// recorded without waiting for the other items. An item is matched to the PR lines of the Memo PD by material code (there is no
+// line-level link): at least one such PR line, every one of them approved with nothing left to order, and every PO line behind
+// them RECEIVED (a line covered by stock only counts as in). A code that appears on several items counts for all of them.
+const memoPDItemReceivedSQL = `(
+	NULLIF(i.mat_code, '') IS NOT NULL
+	AND EXISTS (SELECT 1 FROM purchase_request_line l JOIN purchase_request pr ON pr.id = l.pr_id
+	             WHERE pr.memo_pd_id = i.memo_pd_id AND pr.deleted_at IS NULL AND pr.status NOT IN ('CANCELLED','REJECTED')
+	               AND l.mat_code = i.mat_code)
+	AND NOT EXISTS (
+	    SELECT 1 FROM purchase_request_line l JOIN purchase_request pr ON pr.id = l.pr_id
+	     WHERE pr.memo_pd_id = i.memo_pd_id AND pr.deleted_at IS NULL AND pr.status NOT IN ('CANCELLED','REJECTED')
+	       AND l.mat_code = i.mat_code
+	       AND (pr.status IN ('DRAFT','PENDING_APPROVAL')
+	            OR l.qty_requested - COALESCE(l.qty_reserved,0) - COALESCE(l.qty_ordered,0) > 0
+	            OR EXISTS (SELECT 1 FROM purchase_order_line pol JOIN purchase_order po ON po.id = pol.po_id
+	                        WHERE pol.pr_line_id = l.id AND pol.status NOT IN ('CANCELLED','RECEIVED')
+	                          AND po.deleted_at IS NULL AND po.status NOT IN ('CANCELLED','REJECTED'))
+	            OR (COALESCE(l.qty_reserved,0) = 0 AND NOT EXISTS (
+	                   SELECT 1 FROM purchase_order_line pol JOIN purchase_order po ON po.id = pol.po_id
+	                    WHERE pol.pr_line_id = l.id AND pol.status = 'RECEIVED'
+	                      AND po.deleted_at IS NULL AND po.status NOT IN ('CANCELLED','REJECTED')))))
+)`
+
+// memoPDAnyItemReceivedSQL ($1 = memo_pd.id): at least one METAL item has its goods in (block 3 can be started).
+const memoPDAnyItemReceivedSQL = `
+	SELECT EXISTS (SELECT 1 FROM memo_pd_item i WHERE i.memo_pd_id = $1 AND i.item_type = 'METAL' AND ` + memoPDItemReceivedSQL + `)`
+
 // memoPDIcCompleteSQL ($1 = memo_pd.id): block 3 is saved for every METAL row (Qty ที่เบิกใช้ + Scrap Qty; the note is
 // optional). From then on it is final and cannot be edited again.
 const memoPDIcCompleteSQL = `
@@ -215,15 +245,16 @@ func (h *MemoPDHandler) load(ctx context.Context, id, userID int64) (*memoPD, er
 	m.Items = []memoPDItem{}
 	rows, err := h.db.Query(ctx, `
 		SELECT id, line_no, item_type, mat_code, mat_name, qty::float8, unit, net_bom::float8, net_bom_unit,
-		       scrap_qty_plan::float8, scrap_pct::float8, dept_code, used_qty::float8, scrap_qty::float8, scrap_note, full_weight::float8, full_weight_unit, scrap_qty_plan_unit, used_qty_unit, scrap_qty_unit, scrap_actual_unit
-		FROM memo_pd_item WHERE memo_pd_id = $1 ORDER BY line_no`, id)
+		       scrap_qty_plan::float8, scrap_pct::float8, dept_code, used_qty::float8, scrap_qty::float8, scrap_note, full_weight::float8, full_weight_unit, scrap_qty_plan_unit, used_qty_unit, scrap_qty_unit, scrap_actual_unit, scrap_sheet_printed_at,
+		       ` + memoPDItemReceivedSQL + ` AS received
+		FROM memo_pd_item i WHERE memo_pd_id = $1 ORDER BY line_no`, id)
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
 		var it memoPDItem
 		if err := rows.Scan(&it.ID, &it.LineNo, &it.ItemType, &it.MatCode, &it.MatName, &it.Qty, &it.Unit, &it.NetBom, &it.NetBomUnit,
-			&it.ScrapQtyPlan, &it.ScrapPct, &it.DeptCode, &it.UsedQty, &it.ScrapQty, &it.ScrapNote, &it.FullWeight, &it.FullWeightUnit, &it.ScrapQtyPlanUnit, &it.UsedQtyUnit, &it.ScrapQtyUnit, &it.ScrapActualUnit); err != nil {
+			&it.ScrapQtyPlan, &it.ScrapPct, &it.DeptCode, &it.UsedQty, &it.ScrapQty, &it.ScrapNote, &it.FullWeight, &it.FullWeightUnit, &it.ScrapQtyPlanUnit, &it.UsedQtyUnit, &it.ScrapQtyUnit, &it.ScrapActualUnit, &it.ScrapSheetPrintedAt, &it.Received); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -250,7 +281,7 @@ func (h *MemoPDHandler) load(ctx context.Context, id, userID int64) (*memoPD, er
 	_ = h.db.QueryRow(ctx, `SELECT ic_notified_at IS NOT NULL FROM memo_pd WHERE id = $1`, id).Scan(&m.ICNotified)
 	m.flags(userID)
 	if m.CanFillIC {
-		if err := h.db.QueryRow(ctx, memoPDGoodsReceivedSQL, id).Scan(&m.CanFillIC); err != nil {
+		if err := h.db.QueryRow(ctx, memoPDAnyItemReceivedSQL, id).Scan(&m.CanFillIC); err != nil {
 			return nil, err
 		}
 	}
@@ -1053,12 +1084,12 @@ func (h *MemoPDHandler) IcRecord(c *fiber.Ctx) error {
 	if status != "APPROVED" {
 		return fiber.NewError(fiber.StatusConflict, "บันทึกได้เฉพาะใบบันทึกที่อนุมัติแล้ว")
 	}
-	var received bool
-	if err := tx.QueryRow(ctx, memoPDGoodsReceivedSQL, id).Scan(&received); err != nil {
+	var anyReceived bool
+	if err := tx.QueryRow(ctx, memoPDAnyItemReceivedSQL, id).Scan(&anyReceived); err != nil {
 		return err
 	}
-	if !received {
-		return fiber.NewError(fiber.StatusConflict, "ยังรับของไม่ครบ จึงบันทึกการเบิกใช้ไม่ได้")
+	if !anyReceived {
+		return fiber.NewError(fiber.StatusConflict, "ยังไม่มีรายการที่รับของ จึงบันทึกการเบิกใช้ไม่ได้")
 	}
 	var complete bool
 	if err := tx.QueryRow(ctx, memoPDIcCompleteSQL, id).Scan(&complete); err != nil {
@@ -1072,6 +1103,22 @@ func (h *MemoPDHandler) IcRecord(c *fiber.Ctx) error {
 			if f != nil && (*f < 0 || memoPDBad(*f)) {
 				return fiber.NewError(fiber.StatusBadRequest, "จำนวนต้องไม่ติดลบ")
 			}
+		}
+		// block 3 of a row opens as soon as that row's goods are in; a row still waiting is left untouched
+		var itemReceived bool
+		var itemName string
+		if err := tx.QueryRow(ctx, `SELECT `+memoPDItemReceivedSQL+`, i.mat_name FROM memo_pd_item i WHERE i.id = $1 AND i.memo_pd_id = $2 AND i.item_type = 'METAL'`,
+			it.ID, id).Scan(&itemReceived, &itemName); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				continue
+			}
+			return err
+		}
+		if !itemReceived {
+			if it.UsedQty != nil || it.ScrapQty != nil {
+				return fiber.NewError(fiber.StatusConflict, "รายการ "+itemName+" ยังรับของไม่ครบ จึงบันทึกการเบิกใช้ไม่ได้")
+			}
+			continue
 		}
 		usedUnit, scrapUnit := trimPtr(it.UsedUnit), trimPtr(it.ScrapUnit)
 		pctUnit := trimPtr(it.PctUnit)
@@ -1103,6 +1150,31 @@ func (h *MemoPDHandler) IcRecord(c *fiber.Ctx) error {
 		return err
 	}
 	return c.JSON(fiber.Map{"success": true, "message": "บันทึกข้อมูลการเบิกใช้เรียบร้อย", "data": m})
+}
+
+// ScrapSheetPrinted  PUT /memo-pd/scrap-sheet-printed — the items just sent to print on a ใบตรวจ Scrap are remembered, so the
+// pick list shows them as Completed from then on. Body: {"item_ids":[1,2,3]}. Only items of APPROVED documents; an item
+// already marked keeps its first print time. Returns how many items were newly marked.
+func (h *MemoPDHandler) ScrapSheetPrinted(c *fiber.Ctx) error {
+	claims := middleware.GetClaims(c)
+	if claims == nil {
+		return fiber.NewError(fiber.StatusUnauthorized, "unauthorized")
+	}
+	var body struct {
+		ItemIDs []int64 `json:"item_ids"`
+	}
+	if err := c.BodyParser(&body); err != nil || len(body.ItemIDs) == 0 {
+		return fiber.NewError(fiber.StatusBadRequest, "ไม่มีรายการให้บันทึก")
+	}
+	tag, err := h.db.Exec(context.Background(), `
+		UPDATE memo_pd_item i SET scrap_sheet_printed_at = now(), scrap_sheet_printed_by = $2
+		  FROM memo_pd m
+		 WHERE m.id = i.memo_pd_id AND m.status = 'APPROVED' AND i.id = ANY($1) AND i.scrap_sheet_printed_at IS NULL`,
+		body.ItemIDs, claims.UserID)
+	if err != nil {
+		return err
+	}
+	return c.JSON(fiber.Map{"success": true, "marked": tag.RowsAffected()})
 }
 
 // ForPR  GET /memo-pd/for-pr?search=&project_code= — approved Memo PD the caller may attach to a new PR

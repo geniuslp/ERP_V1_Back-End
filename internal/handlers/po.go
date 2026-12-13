@@ -1636,7 +1636,7 @@ const sqlPRNotUsedByWO = `NOT EXISTS (
 
 // GetAvailablePRs godoc
 // @Summary      List PRs eligible to be linked to a new PO
-// @Description  Each row also carries project_code and project_name (LEFT JOIN project; null when the PR has no project). Returns COMPLETED and PARTIALLY_FILLED PRs that still have at least one line with remaining (qty_requested - qty_reserved - qty_ordered) > 0 — same rule as GET /po/pr-lines/{pr_id}. A PR can appear here even if it already has an active PO — split ordering lets the same PR line be divided across multiple POs/suppliers as long as some quantity is left; see GET /po/pr-lines/{pr_id} for the per-line remaining breakdown.
+// @Description  Each row also carries project_code and project_name (LEFT JOIN project; null when the PR has no project) and memo_id/memo_no (project Memo) or memo_pd_id/memo_pd_no (Memo PD, Production) — null when the PR has none. Returns COMPLETED and PARTIALLY_FILLED PRs that still have at least one line with remaining (qty_requested - qty_reserved - qty_ordered) > 0 — same rule as GET /po/pr-lines/{pr_id}. A PR can appear here even if it already has an active PO — split ordering lets the same PR line be divided across multiple POs/suppliers as long as some quantity is left; see GET /po/pr-lines/{pr_id} for the per-line remaining breakdown.
 // @Tags         Purchase Order
 // @Security     BearerAuth
 // @Produce      json
@@ -1652,10 +1652,13 @@ func (h *POHandler) GetAvailablePRs(c *fiber.Ctx) error {
 		    u.full_name AS requested_by_name,
 		    pr.created_at,
 		    NULLIF(pr.project_code, '') AS project_code,
-		    NULLIF(p.project_name, '') AS project_name
+		    NULLIF(p.project_name, '') AS project_name,
+		    pr.memo_id, m.memo_no, pr.memo_pd_id, mp.memo_pd_no
 		FROM purchase_request pr
 		LEFT JOIN users u ON u.id = pr.requested_by
 		LEFT JOIN project p ON p.project_code = pr.project_code
+		LEFT JOIN memo m ON m.id = pr.memo_id
+		LEFT JOIN memo_pd mp ON mp.id = pr.memo_pd_id
 		WHERE `+sqlPRPickerStatuses+` AND pr.deleted_at IS NULL
 		  AND `+sqlPRHasOrderableLine+`
 		  AND `+sqlPRNotUsedByWO+`
@@ -1674,12 +1677,17 @@ func (h *POHandler) GetAvailablePRs(c *fiber.Ctx) error {
 		CreatedAt       time.Time `json:"created_at"`
 		ProjectCode     *string   `json:"project_code"` // null for PRs without a project (e.g. OH order types)
 		ProjectName     *string   `json:"project_name"`
+		MemoID          *int64    `json:"memo_id"`    // PR opened from a project Memo
+		MemoNo          *string   `json:"memo_no"`
+		MemoPDID        *int64    `json:"memo_pd_id"` // PR opened from a Memo PD (Production)
+		MemoPDNo        *string   `json:"memo_pd_no"`
 	}
 
 	items := []AvailablePR{}
 	for rows.Next() {
 		var r AvailablePR
-		if err := rows.Scan(&r.PRID, &r.PRNo, &r.Status, &r.RequestedBy, &r.RequestedByName, &r.CreatedAt, &r.ProjectCode, &r.ProjectName); err != nil {
+		if err := rows.Scan(&r.PRID, &r.PRNo, &r.Status, &r.RequestedBy, &r.RequestedByName, &r.CreatedAt, &r.ProjectCode, &r.ProjectName,
+			&r.MemoID, &r.MemoNo, &r.MemoPDID, &r.MemoPDNo); err != nil {
 			return err
 		}
 		items = append(items, r)

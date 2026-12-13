@@ -423,6 +423,7 @@ func Register(app *fiber.App, db *pgxpool.Pool, cfg *config.Config) {
 	memoPD.Get("/:id/pr-lines", middleware.RequireMenuPermission(db, "MENU_PR_CREATE", "write"), memoPDH.PRLines)
 	memoPD.Get("/approval", middleware.RequireMenuPermission(db, "MENU_MEMO_PD_APPROVAL", "read"), memoPDH.ListApproval)
 	memoPD.Get("/:id", memoPDH.Get) // read right of 1.2 / 2.2 / 3.2 is checked inside the handler
+	memoPD.Put("/scrap-sheet-printed", middleware.RequireMenuPermission(db, "MENU_MEMO_PD_LIST", "read"), memoPDH.ScrapSheetPrinted)
 	memoPD.Put("/:id/approve", middleware.RequireMenuPermission(db, "MENU_MEMO_PD_APPROVAL", "write"), memoPDH.Approve)
 	memoPD.Put("/:id/ic-record", middleware.RequireMenuPermission(db, "MENU_MEMO_PD_APPROVAL", "write"), memoPDH.IcRecord)
 	memoPD.Put("/:id/reject", middleware.RequireMenuPermission(db, "MENU_MEMO_PD_APPROVAL", "write"), memoPDH.Reject)

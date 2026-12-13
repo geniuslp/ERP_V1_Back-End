@@ -11804,12 +11804,14 @@ paths:
   /po/available-prs:
     get:
       description: Each row also carries project_code and project_name (LEFT JOIN
-        project; null when the PR has no project). Returns COMPLETED and PARTIALLY_FILLED
-        PRs that still have at least one line with remaining (qty_requested - qty_reserved
-        - qty_ordered) > 0 — same rule as GET /po/pr-lines/{pr_id}. A PR can appear
-        here even if it already has an active PO — split ordering lets the same PR
-        line be divided across multiple POs/suppliers as long as some quantity is
-        left; see GET /po/pr-lines/{pr_id} for the per-line remaining breakdown.
+        project; null when the PR has no project) and memo_id/memo_no (project Memo)
+        or memo_pd_id/memo_pd_no (Memo PD, Production) — null when the PR has none.
+        Returns COMPLETED and PARTIALLY_FILLED PRs that still have at least one line
+        with remaining (qty_requested - qty_reserved - qty_ordered) > 0 — same rule
+        as GET /po/pr-lines/{pr_id}. A PR can appear here even if it already has an
+        active PO — split ordering lets the same PR line be divided across multiple
+        POs/suppliers as long as some quantity is left; see GET /po/pr-lines/{pr_id}
+        for the per-line remaining breakdown.
       produces:
       - application/json
       responses:
