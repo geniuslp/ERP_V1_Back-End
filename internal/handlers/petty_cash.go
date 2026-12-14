@@ -668,6 +668,9 @@ func (h *PettyCashHandler) List(c *fiber.Ctx) error {
 		args = append(args, f.DateTo)
 		i++
 	}
+	if f.NotCovered {
+		where += " AND NOT EXISTS (SELECT 1 FROM petty_cash_cover_doc cd WHERE cd.pc_id = pc.id)"
+	}
 	switch strings.ToUpper(f.PaymentStatus) {
 	case "PAID":
 		where += " AND " + pcPaymentStatusSQL + " = 'PAID'"
