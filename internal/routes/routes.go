@@ -571,6 +571,10 @@ func Register(app *fiber.App, db *pgxpool.Pool, cfg *config.Config) {
 	finance.Get("/payments/:doc_type/:doc_id/installments", financeH.GetInstallments)
 	finance.Put("/payments/:doc_type/:doc_id/installments", financeH.SaveInstallments)
 	finance.Get("/payments/:doc_type/:doc_id", financeH.GetPayableDoc)
+	// Petty cash cover pages (ใบปะหน้า) on the finance payment tab: list, history, and pay a whole cover as one payment.
+	finance.Get("/pc-covers", pettyCashH.ListCovers)
+	finance.Get("/pc-covers/:id/payments", pettyCashH.ListCoverPayments)
+	finance.Post("/pc-covers/:id/pay", pettyCashH.PayCover)
 
 	// Stock Transfer (ย้ายคลัง)
 	stockTransferH := handlers.NewStockTransferHandler(db)

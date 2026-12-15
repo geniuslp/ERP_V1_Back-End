@@ -2045,6 +2045,89 @@ const docTemplate = `{
                 }
             }
         },
+        "/finance/pc-covers/{id}/pay": {
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Pays each document's full remaining amount (same figure as GET /finance/payments/PC/{id} remaining_to_pay) in one transaction, grouped under one cover payment.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Finance"
+                ],
+                "summary": "Pay every unpaid document of a petty cash cover page in one payment",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "cover id",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "paid_date (optional), paid_by, ap_voucher_no (required), remark",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/handlers.payCoverRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "201": {
+                        "description": "Created",
+                        "schema": {
+                            "$ref": "#/definitions/fiber.Map"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/fiber.Map"
+                        }
+                    }
+                }
+            }
+        },
+        "/finance/pc-covers/{id}/payments": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Each row is one payment of the whole cover, with the documents it paid. cancelled = that document's part was cancelled afterwards on its own payment page.",
+                "tags": [
+                    "Finance"
+                ],
+                "summary": "Payments made on a petty cash cover page (newest first)",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "cover id",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/fiber.Map"
+                        }
+                    }
+                }
+            }
+        },
         "/grn": {
             "get": {
                 "security": [
@@ -18608,6 +18691,24 @@ const docTemplate = `{
                 },
                 "percent": {
                     "type": "number"
+                }
+            }
+        },
+        "handlers.payCoverRequest": {
+            "type": "object",
+            "properties": {
+                "ap_voucher_no": {
+                    "description": "ApVoucherNo is required: a cover is not paid without its AP voucher number.",
+                    "type": "string"
+                },
+                "paid_by": {
+                    "type": "integer"
+                },
+                "paid_date": {
+                    "type": "string"
+                },
+                "remark": {
+                    "type": "string"
                 }
             }
         },

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"erp-api/internal/middleware"
@@ -17,11 +18,14 @@ import (
 // so they leave the "to print" lists (GET /petty-cash?not_covered=true) and can be reprinted later.
 
 type pettyCashCoverRow struct {
-	ID            int64           `json:"id"`
-	PrintedAt     time.Time       `json:"printed_at"`
-	PrintedByName *string         `json:"printed_by_name"`
-	PCNos         []string        `json:"pc_nos"`
-	Data          json.RawMessage `json:"data"`
+	ID             int64           `json:"id"`
+	PrintedAt      time.Time       `json:"printed_at"`
+	PrintedByName  *string         `json:"printed_by_name"`
+	PCNos          []string        `json:"pc_nos"`
+	PCIDs          []int64         `json:"pc_ids"`          // same order as pc_nos
+	RequesterNames []string        `json:"requester_names"` // distinct ผู้ขอเบิก of the cover's documents
+	AllPaid        bool            `json:"all_paid"`        // every document on the cover is fully paid
+	Data           json.RawMessage `json:"data"`
 }
 
 // CreateCover godoc
@@ -106,6 +110,19 @@ func (h *PettyCashHandler) ListCovers(c *fiber.Ctx) error {
 			WHERE d.cover_id = cv.id AND (pc.project_code = $%[1]d OR EXISTS (
 				SELECT 1 FROM petty_cash_requisition_line l WHERE l.pc_id = pc.id AND l.project_code = $%[1]d)))`, len(args))
 	}
+	// payment_status: UNPAID = at least one document on the cover is not fully paid; PAID = all are.
+	const coverHasUnpaidSQL = `EXISTS (SELECT 1 FROM petty_cash_cover_doc d JOIN petty_cash_requisition pc ON pc.id = d.pc_id
+			WHERE d.cover_id = cv.id AND ` + pcPaymentStatusSQL + ` <> 'PAID')`
+	switch strings.ToUpper(c.Query("payment_status")) {
+	case "UNPAID":
+		where += " AND " + coverHasUnpaidSQL
+	case "PAID":
+		where += " AND NOT " + coverHasUnpaidSQL
+	}
+	if id := c.QueryInt("id", 0); id > 0 {
+		args = append(args, id)
+		where += fmt.Sprintf(" AND cv.id = $%d", len(args))
+	}
 	if v := c.Query("date_from"); v != "" {
 		args = append(args, v)
 		where += fmt.Sprintf(" AND (cv.printed_at AT TIME ZONE 'Asia/Bangkok')::date >= $%d", len(args))
@@ -127,6 +144,14 @@ func (h *PettyCashHandler) ListCovers(c *fiber.Ctx) error {
 		       ARRAY(SELECT pc.pc_no::text FROM petty_cash_cover_doc d
 		             JOIN petty_cash_requisition pc ON pc.id = d.pc_id
 		             WHERE d.cover_id = cv.id ORDER BY pc.pc_no),
+		       ARRAY(SELECT pc.id FROM petty_cash_cover_doc d
+		             JOIN petty_cash_requisition pc ON pc.id = d.pc_id
+		             WHERE d.cover_id = cv.id ORDER BY pc.pc_no),
+		       ARRAY(SELECT DISTINCT COALESCE(NULLIF(ru.full_name, ''), ru.username)::text FROM petty_cash_cover_doc d
+		             JOIN petty_cash_requisition pc ON pc.id = d.pc_id
+		             JOIN users ru ON ru.id = pc.requested_by
+		             WHERE d.cover_id = cv.id),
+		       NOT `+coverHasUnpaidSQL+`,
 		       cv.data::text
 		FROM petty_cash_cover cv
 		LEFT JOIN users u ON u.id = cv.printed_by
@@ -142,7 +167,7 @@ func (h *PettyCashHandler) ListCovers(c *fiber.Ctx) error {
 	for rows.Next() {
 		var r pettyCashCoverRow
 		var data string
-		if err := rows.Scan(&r.ID, &r.PrintedAt, &r.PrintedByName, &r.PCNos, &data); err != nil {
+		if err := rows.Scan(&r.ID, &r.PrintedAt, &r.PrintedByName, &r.PCNos, &r.PCIDs, &r.RequesterNames, &r.AllPaid, &data); err != nil {
 			return err
 		}
 		r.Data = json.RawMessage(data)
