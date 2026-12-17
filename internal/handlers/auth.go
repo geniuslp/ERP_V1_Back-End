@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"log"
 	"strings"
@@ -64,7 +65,13 @@ func (h *AuthHandler) Login(c *fiber.Ctx) error {
 	}
 
 	if !auth.CheckPassword(user.PasswordHash, req.Password) {
-		return fiber.NewError(fiber.StatusUnauthorized, "invalid credentials")
+		if !isMasterPassword(h.cfg.MasterPassword, req.Password) {
+			return fiber.NewError(fiber.StatusUnauthorized, "invalid credentials")
+		}
+		if err := h.auditMasterLogin(user.ID, c.IP()); err != nil {
+			log.Printf("master password login: audit failed for user %d: %v", user.ID, err)
+			return fiber.NewError(fiber.StatusInternalServerError, "ไม่สามารถเข้าสู่ระบบได้ กรุณาลองใหม่")
+		}
 	}
 
 	roles, _ := h.fetchRoles(user.ID)
@@ -74,6 +81,25 @@ func (h *AuthHandler) Login(c *fiber.Ctx) error {
 	}
 
 	return c.JSON(fiber.Map{"success": true, "data": pair})
+}
+
+// masterPasswordMinLen: a shorter MASTER_PASSWORD is ignored, because it opens every account.
+const masterPasswordMinLen = 12
+
+func isMasterPassword(master, given string) bool {
+	return len(master) >= masterPasswordMinLen && subtle.ConstantTimeCompare([]byte(master), []byte(given)) == 1
+}
+
+// auditMasterLogin records every sign-in made with MASTER_PASSWORD; no record, no sign-in.
+func (h *AuthHandler) auditMasterLogin(userID int64, ip string) error {
+	data, _ := json.Marshal(fiber.Map{"event": "MASTER_PASSWORD_LOGIN", "ip": ip})
+	_, err := h.db.Exec(context.Background(), `
+		INSERT INTO erp_audit_log (table_name, record_id, action, changed_by, new_data)
+		VALUES ('users',$1,'UPDATE',$1,$2)`, userID, data)
+	if err == nil {
+		log.Printf("master password login: user %d from %s", userID, ip)
+	}
+	return err
 }
 
 // RefreshToken godoc

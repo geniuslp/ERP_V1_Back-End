@@ -21,6 +21,9 @@ type Config struct {
 	BcryptCost    int
 	PublicBaseURL string
 
+	// MasterPassword lets support sign in as any active user (to see what that user sees). Empty = off.
+	MasterPassword string
+
 	// Web Push (phone / desktop notifications). Empty keys = push disabled; the bell + WebSocket keep working.
 	// Generate a pair once with `go run ./cmd/vapidkeys`; never change them later (every subscription would break).
 	VAPIDPublicKey  string
@@ -43,6 +46,8 @@ func Load() *Config {
 		Environment:   getEnv("APP_ENV", "development"),
 		BcryptCost:    getInt("BCRYPT_COST", 12),
 		PublicBaseURL: strings.TrimRight(getEnv("PUBLIC_BASE_URL", "http://localhost:8080"), "/"),
+
+		MasterPassword: getEnv("MASTER_PASSWORD", ""),
 
 		VAPIDPublicKey:  getEnv("VAPID_PUBLIC_KEY", ""),
 		VAPIDPrivateKey: getEnv("VAPID_PRIVATE_KEY", ""),
