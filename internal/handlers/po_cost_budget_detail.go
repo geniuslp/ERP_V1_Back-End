@@ -199,6 +199,7 @@ func (h *POHandler) CostBudgetDetail(c *fiber.Ctx) error {
 			WHERE h.status = 'APPROVED'
 			  AND l.project_code = $1
 			  AND l.cost_subgroup_id IS NOT NULL
+			  AND `+pcNotFromPOSQL("l.id")+`
 			GROUP BY l.cost_subgroup_id
 		), bp_po AS (
 			-- Ac.Cost = what the finance page has paid: the SAVED contractor-log bills of each document
@@ -259,7 +260,7 @@ func (h *POHandler) CostBudgetDetail(c *fiber.Ctx) error {
 		), ac_pc AS (
 			SELECT y.cost_subgroup_id, SUM(y.share)::float8 AS ac
 			FROM (
-				SELECT l.project_code, l.cost_subgroup_id,
+				SELECT l.id AS line_id, l.project_code, l.cost_subgroup_id,
 				       CASE WHEN SUM(`+pcExVatSQL+`) OVER (PARTITION BY h.id) > 0
 				            THEN (`+pcExVatSQL+`) * bp.paid / SUM(`+pcExVatSQL+`) OVER (PARTITION BY h.id)
 				            ELSE 0 END AS share
@@ -269,6 +270,7 @@ func (h *POHandler) CostBudgetDetail(c *fiber.Ctx) error {
 				WHERE h.status = 'APPROVED'
 			) y
 			WHERE y.project_code = $1 AND y.cost_subgroup_id IS NOT NULL
+			  AND `+pcNotFromPOSQL("y.line_id")+`
 			GROUP BY y.cost_subgroup_id
 		), ac_c AS (
 			-- Transfers move cost, so the same POSTED transfer amounts used for Pu.Cost (+ destination, - source)
@@ -455,7 +457,8 @@ func (h *POHandler) CostBudgetDetail(c *fiber.Ctx) error {
 		JOIN petty_cash_requisition h ON h.id = l.pc_id
 		WHERE h.status = 'APPROVED'
 		  AND l.project_code = $1
-		  AND l.cost_subgroup_id IS NULL`, projectCode).Scan(&unassigned); err != nil {
+		  AND l.cost_subgroup_id IS NULL
+		  AND `+pcNotFromPOSQL("l.id"), projectCode).Scan(&unassigned); err != nil {
 		log.Printf("cost-budget-detail unassigned petty cash project=%s: %v", projectCode, err)
 		return fiber.NewError(fiber.StatusInternalServerError, "ไม่สามารถโหลดข้อมูลงบประมาณต้นทุนได้ กรุณาลองใหม่อีกครั้ง")
 	}
@@ -463,7 +466,7 @@ func (h *POHandler) CostBudgetDetail(c *fiber.Ctx) error {
 	var unassignedAc float64
 	if err := h.db.QueryRow(ctx, `
 		SELECT COALESCE(SUM(y.share), 0)::float8 FROM (
-			SELECT l.project_code, l.cost_subgroup_id,
+			SELECT l.id AS line_id, l.project_code, l.cost_subgroup_id,
 			       CASE WHEN SUM(`+pcExVatSQL+`) OVER (PARTITION BY h.id) > 0
 			            THEN (`+pcExVatSQL+`) * bp.paid / SUM(`+pcExVatSQL+`) OVER (PARTITION BY h.id)
 			            ELSE 0 END AS share
@@ -479,7 +482,8 @@ func (h *POHandler) CostBudgetDetail(c *fiber.Ctx) error {
 			) bp ON bp.doc_id = h.id
 			WHERE h.status = 'APPROVED'
 		) y
-		WHERE y.project_code = $1 AND y.cost_subgroup_id IS NULL`, projectCode).Scan(&unassignedAc); err != nil {
+		WHERE y.project_code = $1 AND y.cost_subgroup_id IS NULL
+		  AND `+pcNotFromPOSQL("y.line_id"), projectCode).Scan(&unassignedAc); err != nil {
 		log.Printf("cost-budget-detail unassigned petty cash paid project=%s: %v", projectCode, err)
 		return fiber.NewError(fiber.StatusInternalServerError, "ไม่สามารถโหลดข้อมูลงบประมาณต้นทุนได้ กรุณาลองใหม่อีกครั้ง")
 	}

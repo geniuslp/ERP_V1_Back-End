@@ -32,8 +32,10 @@ func (h *UsersHandler) GetWarehouses(c *fiber.Ctx) error {
 		log.Printf("user warehouse list user=%d: %v", id, err)
 		return fiber.NewError(fiber.StatusInternalServerError, "ไม่สามารถโหลดคลังที่ประจำได้ กรุณาลองใหม่อีกครั้ง")
 	}
-	var scProject bool
-	if err := h.db.QueryRow(context.Background(), `SELECT is_sc_project FROM users WHERE id = $1`, id).Scan(&scProject); err != nil {
+	var scProject, refProject, refProduction bool
+	if err := h.db.QueryRow(context.Background(),
+		`SELECT is_sc_project, ref_see_project, ref_see_production FROM users WHERE id = $1`, id).
+		Scan(&scProject, &refProject, &refProduction); err != nil {
 		return fail(err)
 	}
 	rows, err := h.db.Query(context.Background(),
@@ -48,7 +50,8 @@ func (h *UsersHandler) GetWarehouses(c *fiber.Ctx) error {
 	if codes == nil {
 		codes = []string{}
 	}
-	return c.JSON(fiber.Map{"success": true, "data": codes, "is_sc_project": scProject})
+	return c.JSON(fiber.Map{"success": true, "data": codes, "is_sc_project": scProject,
+		"ref_see_project": refProject, "ref_see_production": refProduction})
 }
 
 // UpdateWarehouses godoc
@@ -70,6 +73,9 @@ func (h *UsersHandler) UpdateWarehouses(c *fiber.Ctx) error {
 	var req struct {
 		WarehouseCodes []string `json:"warehouse_codes"`
 		IsScProject    *bool    `json:"is_sc_project"`
+		// Reference-panel ticks (migration 114); left as is when omitted.
+		RefSeeProject    *bool `json:"ref_see_project"`
+		RefSeeProduction *bool `json:"ref_see_production"`
 	}
 	if err := c.BodyParser(&req); err != nil || req.WarehouseCodes == nil {
 		return fiber.NewError(fiber.StatusBadRequest, "invalid request body")
@@ -95,8 +101,12 @@ func (h *UsersHandler) UpdateWarehouses(c *fiber.Ctx) error {
 		ON CONFLICT DO NOTHING`, id, req.WarehouseCodes, middleware.GetClaims(c).UserID); err != nil {
 		return fail(err)
 	}
-	if _, err := tx.Exec(ctx, `UPDATE users SET is_sc_project = COALESCE($2::bool, is_sc_project) WHERE id = $1`,
-		id, req.IsScProject); err != nil {
+	if _, err := tx.Exec(ctx, `
+		UPDATE users SET is_sc_project = COALESCE($2::bool, is_sc_project),
+		                 ref_see_project = COALESCE($3::bool, ref_see_project),
+		                 ref_see_production = COALESCE($4::bool, ref_see_production)
+		WHERE id = $1`,
+		id, req.IsScProject, req.RefSeeProject, req.RefSeeProduction); err != nil {
 		return fail(err)
 	}
 	if err := tx.Commit(ctx); err != nil {

@@ -20013,6 +20013,10 @@ const docTemplate = `{
                 "discount": {
                     "type": "number"
                 },
+                "from_po": {
+                    "description": "เบิกค่าใช้จ่ายจาก PO: reimbursement of goods that have a PO; left out of the project cost.",
+                    "type": "boolean"
+                },
                 "has_tax_invoice": {
                     "type": "boolean"
                 },
@@ -22939,6 +22943,13 @@ const docTemplate = `{
                 },
                 "location_code": {
                     "type": "string"
+                },
+                "ref_see_production": {
+                    "type": "boolean"
+                },
+                "ref_see_project": {
+                    "description": "Reference-panel ticks (migration 114); only /auth/me fills them.",
+                    "type": "boolean"
                 },
                 "role_infos": {
                     "type": "array",

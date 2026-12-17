@@ -86,9 +86,15 @@ WITH po AS (
 	WHERE o.deleted_at IS NULL AND o.project_code IS NOT NULL AND bl.line_code IN ('ADV', 'PROGRESS', 'ADV_DEDUCT', 'RETENTION')
 	GROUP BY o.project_code
 ), pc_paid AS (
-	SELECT h.project_code, SUM(bl.amount * ` + billSignSQL + `) AS ac
+	-- Only the share of the document that is not ticked from_po is project cost.
+	SELECT h.project_code, SUM(bl.amount * ` + billSignSQL + ` * COALESCE(free.f, 1)) AS ac
 	FROM wo_contractor_log lg
 	JOIN petty_cash_requisition h ON h.id = lg.pc_id
+	LEFT JOIN LATERAL (
+		SELECT COALESCE(SUM(` + pcExVatSQL + `) FILTER (WHERE ` + pcNotFromPOSQL("l.id") + `), 0)
+		       / NULLIF(SUM(` + pcExVatSQL + `), 0) AS f
+		FROM petty_cash_requisition_line l WHERE l.pc_id = h.id
+	) free ON TRUE
 	JOIN wo_contractor_log_bill b ON b.log_id = lg.id AND b.status = 'SAVED'
 	JOIN wo_contractor_log_bill_line bl ON bl.bill_id = b.id
 	WHERE h.project_code IS NOT NULL AND bl.line_code IN ('ADV', 'PROGRESS', 'ADV_DEDUCT', 'RETENTION')
@@ -98,6 +104,7 @@ WITH po AS (
 	FROM petty_cash_requisition_line l
 	JOIN petty_cash_requisition h ON h.id = l.pc_id
 	WHERE h.status = 'APPROVED' AND l.project_code IS NOT NULL
+	  AND ` + pcNotFromPOSQL("l.id") + `
 	GROUP BY l.project_code
 ), base AS (
 	SELECT p.id, p.customer_id, p.project_code, p.project_name, cu.customer_name,

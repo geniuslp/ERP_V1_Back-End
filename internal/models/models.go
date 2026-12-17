@@ -21,6 +21,9 @@ type User struct {
 	Department   *string        `json:"department,omitempty" db:"department"`
 	DeptCode     *string        `json:"dept_code,omitempty" db:"dept_code"`
 	DeptName     *string        `json:"dept_name,omitempty"`
+	// Reference-panel ticks (migration 114); only /auth/me fills them.
+	RefSeeProject    *bool          `json:"ref_see_project,omitempty"`
+	RefSeeProduction *bool          `json:"ref_see_production,omitempty"`
 	IsActive     bool           `json:"is_active" db:"is_active"`
 	CreatedAt    time.Time      `json:"created_at" db:"created_at"`
 	UpdatedAt    time.Time      `json:"updated_at" db:"updated_at"`
@@ -2115,6 +2118,7 @@ type PettyCashRequisition struct {
 }
 
 type PettyCashLine struct {
+	FromPO bool `json:"from_po"` // เบิกค่าใช้จ่ายจาก PO: not project cost
 	ID             int64    `json:"id" db:"id"`
 	PCID           int64    `json:"pc_id" db:"pc_id"`
 	LineNo         int      `json:"line_no" db:"line_no"`
@@ -2351,6 +2355,8 @@ type CreatePettyCashLineItem struct {
 	WhtPayDate      string   `json:"wht_pay_date"` // YYYY-MM-DD
 	InvoiceNo       string   `json:"invoice_no"`   // optional plain invoice no (max 50)
 	InvoiceDate     string   `json:"invoice_date"` // optional YYYY-MM-DD
+	// เบิกค่าใช้จ่ายจาก PO: reimbursement of goods that have a PO; left out of the project cost.
+	FromPO bool `json:"from_po"`
 	// "ISSUE" (ตัดเบิก) | "STOCK_IN" (เข้าคลัง, needs mat_code). Empty = "ISSUE" (older clients).
 	StockMode string `json:"stock_mode"`
 	// Optional manual overrides. nil = calculate automatically (amount*7% / base*rate%).

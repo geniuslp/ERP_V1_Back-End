@@ -138,12 +138,14 @@ func (h *AuthHandler) Me(c *fiber.Ctx) error {
 	}
 
 	row := h.db.QueryRow(context.Background(), `
-		SELECT id, username, full_name, email, location_code, employee_code, department, is_active, created_at, updated_at
+		SELECT id, username, full_name, email, location_code, employee_code, department, dept_code,
+		       ref_see_project, ref_see_production, is_active, created_at, updated_at
 		FROM users WHERE id = $1`, claims.UserID)
 
 	var u models.User
 	if err := row.Scan(&u.ID, &u.Username, &u.FullName, &u.Email, &u.LocationCode,
-		&u.EmployeeCode, &u.Department, &u.IsActive, &u.CreatedAt, &u.UpdatedAt); err != nil {
+		&u.EmployeeCode, &u.Department, &u.DeptCode, &u.RefSeeProject, &u.RefSeeProduction,
+		&u.IsActive, &u.CreatedAt, &u.UpdatedAt); err != nil {
 		return fiber.NewError(fiber.StatusNotFound, "user not found")
 	}
 	u.Roles = claims.Roles

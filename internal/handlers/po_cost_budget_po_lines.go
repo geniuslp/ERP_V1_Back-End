@@ -192,6 +192,7 @@ func (h *POHandler) CostBudgetPOLines(c *fiber.Ctx) error {
 			LEFT JOIN unit un ON un.id = mc.unit_id
 			WHERE h.status = 'APPROVED' AND l.project_code = $1
 			  AND ((l.cost_subgroup_id IS NULL AND $2::bigint IS NULL) OR l.cost_subgroup_id = $2::bigint)
+			  AND `+pcNotFromPOSQL("l.id")+`
 			UNION ALL
 			-- Project transfers (POSTED) booked on this cost code. Coming in: counterpart = the source project;
 			-- going out: counterpart = the destination project, quantity / amount negative.
