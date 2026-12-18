@@ -369,6 +369,7 @@ func (h *PRApprovalHandler) GetDetail(c *fiber.Ctx) error {
 		JobName            *string                   `json:"job_name,omitempty"`     // resolved from cost_subject+cost_job — job_code is a plain varchar, not an FK, but conventionally composes as subject_code+cost_job.job_code (e.g. "MP" = Material + Metal Structure)
 		ProjectName        *string                   `json:"project_name,omitempty"` // resolved from project_code via the project table (project_code UNIQUE, single-row join)
 		MemoID             *int64                    `json:"memo_id,omitempty"`
+		MemoPDID           *int64                    `json:"memo_pd_id,omitempty"` // PR opened from a Memo PD (Production)
 		MemoNo             *string                   `json:"memo_no,omitempty"` // resolved from memo_id via the memo table (memo id PK, single-row join)
 		PoConversionStatus string                    `json:"po_conversion_status"`
 		LinkedPOs          []LinkedPO                `json:"linked_pos"`
@@ -383,7 +384,7 @@ func (h *PRApprovalHandler) GetDetail(c *fiber.Ctx) error {
 		       COALESCE(u1.full_name, '') AS requested_by, COALESCE(u1.username, '') AS requester_username, pr.requested_by AS requester_id,
 		       pr.approver_id, au.full_name AS approver_name,
 		       pr.location_text, pr.project_code, pr.dept_code, d.dept_name, pr.warehouse_code, w.warehouse_name, pr.remarks,
-		       pr.pr_date::text, pr.required_date::text, pr.created_at::text, pr.pr_type, pr.order_type, pr.job_code, cj.job_name, pj.project_name, pr.memo_id, m.memo_no,
+		       pr.pr_date::text, pr.required_date::text, pr.created_at::text, pr.pr_type, pr.order_type, pr.job_code, cj.job_name, pj.project_name, pr.memo_id, pr.memo_pd_id, m.memo_no,
 		       CASE
 		           WHEN COALESCE(BOOL_AND(COALESCE(prl.qty_ordered, 0) >= prl.qty_requested), false) THEN 'FULLY_CONVERTED'
 		           WHEN COALESCE(BOOL_OR(COALESCE(prl.qty_ordered, 0) > 0), false) THEN 'PARTIALLY_CONVERTED'
@@ -407,7 +408,7 @@ func (h *PRApprovalHandler) GetDetail(c *fiber.Ctx) error {
 		WHERE pr.id = $1 AND pr.deleted_at IS NULL
 		GROUP BY pr.id, pr.pr_no, pr.status, u1.full_name, u1.username, pr.requested_by, pr.approver_id, au.full_name, pr.location_text,
 		         pr.project_code, pr.dept_code, d.dept_name, pr.warehouse_code, w.warehouse_name, pr.remarks,
-		         pr.pr_date, pr.required_date, pr.created_at, pr.pr_type, pr.order_type, pr.job_code, cj.job_name, pj.project_name, pr.memo_id, m.memo_no,
+		         pr.pr_date, pr.required_date, pr.created_at, pr.pr_type, pr.order_type, pr.job_code, cj.job_name, pj.project_name, pr.memo_id, pr.memo_pd_id, m.memo_no,
 		         u1.username, au.username`, id)
 
 	var pr PRDetail
@@ -418,7 +419,7 @@ func (h *PRApprovalHandler) GetDetail(c *fiber.Ctx) error {
 	if err := row.Scan(
 		&pr.ID, &pr.PRNo, &pr.Status, &pr.RequestedBy, &pr.RequesterUsername, &pr.RequesterID,
 		&pr.ApproverID, &pr.ApproverName, &pr.LocationText, &pr.ProjectCode, &pr.DeptCode, &pr.DeptName,
-		&pr.WarehouseCode, &pr.WarehouseName, &pr.Remarks, &pr.PRDate, &pr.RequiredDate, &pr.CreatedAt, &pr.PRType, &pr.OrderType, &pr.JobCode, &pr.JobName, &pr.ProjectName, &pr.MemoID, &pr.MemoNo,
+		&pr.WarehouseCode, &pr.WarehouseName, &pr.Remarks, &pr.PRDate, &pr.RequiredDate, &pr.CreatedAt, &pr.PRType, &pr.OrderType, &pr.JobCode, &pr.JobName, &pr.ProjectName, &pr.MemoID, &pr.MemoPDID, &pr.MemoNo,
 		&pr.PoConversionStatus, &pr.RejectReason, &pr.ApprovedAt, &requesterSigPath, &pr.ApproverUsername,
 	); err != nil {
 		log.Printf("❌ header scan error: %v", err)

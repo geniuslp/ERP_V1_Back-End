@@ -1644,6 +1644,11 @@ const sqlPRNotUsedByWO = `NOT EXISTS (
 // @Success      200  {object}  fiber.Map
 // @Router       /po/available-prs [get]
 func (h *POHandler) GetAvailablePRs(c *fiber.Ctx) error {
+	// Only PRs the caller may open: same project / warehouse scope as the PR list (own PRs stay).
+	scope, args := "", []any{}
+	if uid := searchUserID(c); uid != 0 {
+		scope, args = ` AND `+projectScopeCore("$1", "pr.project_code", "pr.requested_by = $1", false, false), []any{uid}
+	}
 	rows, err := h.db.Query(context.Background(), `
 		SELECT
 		    pr.id,
@@ -1662,8 +1667,8 @@ func (h *POHandler) GetAvailablePRs(c *fiber.Ctx) error {
 		LEFT JOIN memo_pd mp ON mp.id = pr.memo_pd_id
 		WHERE `+sqlPRPickerStatuses+` AND pr.deleted_at IS NULL
 		  AND `+sqlPRHasOrderableLine+`
-		  AND `+sqlPRNotUsedByWO+`
-		ORDER BY pr.created_at DESC`)
+		  AND `+sqlPRNotUsedByWO+scope+`
+		ORDER BY pr.created_at DESC`, args...)
 	if err != nil {
 		return err
 	}
