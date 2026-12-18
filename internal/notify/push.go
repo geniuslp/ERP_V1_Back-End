@@ -39,6 +39,7 @@ type pushPayload struct {
 	Body  string `json:"body"`
 	Link  string `json:"link"` // app-relative (e.g. /pr/12); the service worker prefixes the app base path
 	Tag   string `json:"tag"`  // one notification per document: a newer one replaces the older
+	Badge *int   `json:"badge,omitempty"` // number on the app icon, same count as the bell
 }
 
 type subscription struct {
@@ -76,6 +77,14 @@ func (p *Pusher) Send(ctx context.Context, userID int64, it Item) {
 	}
 	if it.DocType != nil && it.DocID != nil {
 		pl.Tag = *it.DocType + ":" + itoa(*it.DocID)
+	}
+	// Unread, plus approval requests still waiting (the bell's count). On error the badge is simply left as it is.
+	var badge int
+	if err := p.db.QueryRow(ctx, `SELECT COUNT(*) FROM notification n WHERE n.user_id = $1 AND (n.is_read = false OR `+PendingExpr+`)`,
+		userID).Scan(&badge); err != nil {
+		log.Printf("push badge count: %v", err)
+	} else {
+		pl.Badge = &badge
 	}
 	body, _ := json.Marshal(pl)
 
