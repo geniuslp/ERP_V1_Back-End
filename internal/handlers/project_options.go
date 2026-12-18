@@ -48,6 +48,8 @@ func (h *ProjectHandler) Options(c *fiber.Ctx) error {
 	// "Supply Chain Project" users always get only the projects they are responsible for or involved in (plus the
 	// warehouse projects they may see). scope=related (Memo form) applies the same to Project-department users.
 	related := c.Query("scope") == "related"
+	// scope=petty_cash (petty cash form): own projects / warehouses unless Board, admin, Finance or SC Center.
+	pettyCash := c.Query("scope") == "petty_cash"
 	uid := searchUserID(c)
 	rows, err := h.db.Query(context.Background(), `
 		SELECT p.id, p.project_code, p.project_name, p.customer_id, cu.customer_name,
@@ -62,10 +64,14 @@ func (h *ProjectHandler) Options(c *fiber.Ctx) error {
 		  AND (p.is_active OR $3::bool)
 		  AND (NOT $4::bool OR COALESCE(NULLIF(p.linked_warehouse_code, ''), NULLIF(p.warehouse_code, '')) IS NOT NULL)
 		  AND (NOT $5::bool OR COALESCE(NULLIF(p.linked_warehouse_code, ''), NULLIF(p.warehouse_code, '')) IS NULL)
-		  AND (NOT ($7::bool OR `+siteUserSQL("$6")+`) OR `+projectRelatedScopeSQL("$6", "p.project_code")+`)
-		  AND `+warehouseProjectSQL("$6::bigint", "p.project_code")+`
+		  AND CASE WHEN $8::bool THEN
+		        `+pettyCashAllSQL("$6::bigint")+`
+		        OR EXISTS (SELECT 1 FROM project pp WHERE pp.id = p.id AND `+pettyCashOwnProjectSQL("$6::bigint")+`)
+		      ELSE (NOT ($7::bool OR `+siteUserSQL("$6")+`) OR `+projectRelatedScopeSQL("$6", "p.project_code")+`)
+		        AND `+warehouseProjectSQL("$6::bigint", "p.project_code")+`
+		      END
 		ORDER BY p.project_code`,
-		search, includeClosed, includeInactive, warehouseOnly, excludeWarehouse, uid, related)
+		search, includeClosed, includeInactive, warehouseOnly, excludeWarehouse, uid, related, pettyCash)
 	if err != nil {
 		log.Printf("project options: %v", err)
 		return fiber.NewError(fiber.StatusInternalServerError, "ไม่สามารถโหลดรายชื่อโครงการได้ กรุณาลองใหม่อีกครั้ง")

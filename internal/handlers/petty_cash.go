@@ -964,6 +964,15 @@ func (h *PettyCashHandler) Create(c *fiber.Ctx) error {
 	}
 
 	claims := middleware.GetClaims(c)
+	codes := []string{req.ProjectCode}
+	for _, l := range req.Lines {
+		codes = append(codes, l.ProjectCode)
+	}
+	if claims != nil {
+		if err := h.requirePettyCashProjects(ctx, claims.UserID, 0, codes); err != nil {
+			return err
+		}
+	}
 
 	if req.ApproverID != nil {
 		var approverExists bool
@@ -1129,6 +1138,13 @@ func (h *PettyCashHandler) Update(c *fiber.Ctx) error {
 	if currentStatus != "DRAFT" && currentStatus != "PENDING_APPROVAL" && currentStatus != "REJECTED" {
 		return fiber.NewError(fiber.StatusBadRequest,
 			fmt.Sprintf("cannot update petty cash requisition with status '%s' — must be DRAFT, PENDING_APPROVAL or REJECTED", currentStatus))
+	}
+	codes := []string{req.ProjectCode}
+	for _, l := range req.Lines {
+		codes = append(codes, l.ProjectCode)
+	}
+	if err := h.requirePettyCashProjects(ctx, claims.UserID, int64(id), codes); err != nil {
+		return err
 	}
 	// A document already waiting for approval keeps its approver: the in-flight approval request continues
 	// against the edited content, so the request's approver is not applied here.
