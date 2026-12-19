@@ -27,12 +27,21 @@ type woAttachment struct {
 	FileType   *string    `json:"file_type"`
 	UploadedBy *int64     `json:"uploaded_by"`
 	UploadedAt *time.Time `json:"uploaded_at"`
+	FromPR     bool       `json:"from_pr"`         // a file of the linked PR (read-only here)
+	PRNo       *string    `json:"pr_no,omitempty"` // set when from_pr
 }
 
 func (h *WorkOrderHandler) listAttachments(ctx context.Context, woID int64) ([]woAttachment, error) {
 	rows, err := h.db.Query(ctx, `
-		SELECT id, wo_id, file_name, file_path, file_size, file_type, uploaded_by, uploaded_at
-		FROM work_order_attachment WHERE wo_id = $1 ORDER BY uploaded_at, id`, woID)
+		SELECT id, wo_id, file_name, file_path, file_size, file_type, uploaded_by, uploaded_at, FALSE AS from_pr, NULL::text AS pr_no
+		FROM work_order_attachment WHERE wo_id = $1
+		UNION ALL
+		SELECT a.id, w.id, a.file_name, a.file_path, a.file_size, a.file_type, a.uploaded_by, a.uploaded_at, TRUE, pr.pr_no::text
+		FROM work_order w
+		JOIN purchase_request pr ON pr.id = w.pr_id
+		JOIN pr_attachment a ON a.pr_id = pr.id
+		WHERE w.id = $1
+		ORDER BY from_pr DESC, uploaded_at, id`, woID)
 	if err != nil {
 		return nil, err
 	}
@@ -40,7 +49,7 @@ func (h *WorkOrderHandler) listAttachments(ctx context.Context, woID int64) ([]w
 	items := []woAttachment{}
 	for rows.Next() {
 		var a woAttachment
-		if err := rows.Scan(&a.ID, &a.WoID, &a.FileName, &a.FilePath, &a.FileSize, &a.FileType, &a.UploadedBy, &a.UploadedAt); err != nil {
+		if err := rows.Scan(&a.ID, &a.WoID, &a.FileName, &a.FilePath, &a.FileSize, &a.FileType, &a.UploadedBy, &a.UploadedAt, &a.FromPR, &a.PRNo); err != nil {
 			return nil, err
 		}
 		a.FilePath = toAbsoluteFileURL(a.FilePath)

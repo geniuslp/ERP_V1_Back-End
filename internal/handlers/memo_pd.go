@@ -46,7 +46,7 @@ var memoPDWorkGroups = map[string]bool{
 }
 
 func formatMemoPDNo(now time.Time, seq int64) string {
-	return fmt.Sprintf("MEMPD%s-%04d", now.Format("200601"), seq) // MEMPD + YYYYMM - NNNN (e.g. MEMPD202612-0001)
+	return fmt.Sprintf("MPD%s-%04d", now.Format("200601"), seq) // MPD + YYYYMM - NNNN (e.g. MPD202612-0001)
 }
 
 type memoPDItem struct {

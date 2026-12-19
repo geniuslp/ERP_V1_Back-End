@@ -61,7 +61,7 @@ func nextMonthlyNumber(ctx context.Context, tx pgx.Tx, counterTable string, now 
 	return seq, err
 }
 
-// Formats (no hyphen after the prefix, migration 065 renamed the old rows): PRYYYYMM-NNNN, POYYYYMM-NNNN, MEMPJYYMM-NNNN.
+// Formats (no hyphen after the prefix, migration 065 renamed the old rows): PRYYYYMM-NNNN, POYYYYMM-NNNN, MPJYYMM-NNNN.
 func formatPRNo(now time.Time, seq int64) string {
 	return fmt.Sprintf("PR%s-%04d", now.Format("200601"), seq)
 }
@@ -69,7 +69,7 @@ func formatPONo(now time.Time, seq int64) string {
 	return fmt.Sprintf("PO%s-%04d", now.Format("200601"), seq)
 }
 func formatMemoNo(now time.Time, seq int64) string {
-	return fmt.Sprintf("MEMPJ%s-%04d", now.Format("0601"), seq) // MEMPJ + YYMM - NNNN (Memo Project; Memo PD is MEMPD)
+	return fmt.Sprintf("MPJ%s-%04d", now.Format("0601"), seq) // MPJ + YYMM - NNNN (Memo Project; Memo PD is MPD)
 }
 
 // Work order: WOYYYYMM-NNNN. Pre-existing rows (WO-YYYY-NNNNNN) are left untouched.

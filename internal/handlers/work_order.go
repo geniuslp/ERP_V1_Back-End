@@ -187,6 +187,7 @@ const sqlWOEligiblePR = `pr.deleted_at IS NULL
 	AND pr.pr_type IN ('PO_WO','WO_ONLY')
 	AND EXISTS (SELECT 1 FROM purchase_request_line prl_q WHERE prl_q.pr_id = pr.id AND prl_q.qty_requested > 0)
 	AND NOT EXISTS (SELECT 1 FROM (` + sqlActivePOLinks + `) po_lk WHERE po_lk.pr_id = pr.id)
+	AND NOT EXISTS (SELECT 1 FROM purchase_order po WHERE po.pr_id = pr.id AND ` + sqlActivePOPredicate + `)
 	AND NOT EXISTS (
 		SELECT 1 FROM work_order w
 		WHERE w.pr_id = pr.id AND w.id <> $1 AND w.status NOT IN ('CANCELLED','REJECTED')
@@ -1380,6 +1381,19 @@ func (h *WorkOrderHandler) Submit(c *fiber.Ctx) error {
 	}
 	if err := requireApprovalReady(ctx, h.db, "WO", approverID); err != nil {
 		return err
+	}
+
+	// A REJECTED work order had released its PR: a PO (or another WO) may have taken it since.
+	if currentStatus == "REJECTED" {
+		var prID *int64
+		if err := h.db.QueryRow(ctx, `SELECT pr_id FROM work_order WHERE id=$1`, id).Scan(&prID); err != nil {
+			return err
+		}
+		if prID != nil {
+			if err := requireWOPR(ctx, h.db, *prID, id); err != nil {
+				return err
+			}
+		}
 	}
 
 	tx, err := h.db.Begin(ctx)

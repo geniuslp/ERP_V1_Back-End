@@ -1325,6 +1325,9 @@ func (h *POHandler) Create(c *fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
+	if err := requirePRsNotUsedByWO(ctx, h.db, 0, req.PRID, poLinePRLineIDs(req.Lines)); err != nil {
+		return err
+	}
 	if req.DeptCode, err = h.resolvePODeptCode(ctx, req.PRID, req.DeptCode); err != nil {
 		return err
 	}
@@ -1635,6 +1638,44 @@ const sqlPRNotUsedByWO = `NOT EXISTS (
 	WHERE w.pr_id = pr.id AND w.status NOT IN ('CANCELLED','REJECTED')
 )`
 
+// requirePRsNotUsedByWO is the write-side guard of sqlPRNotUsedByWO: 400 when a PR this PO is about to take (by header
+// pr_id or by a line's pr_line_id) was opened as a live work order. PRs this PO already takes are skipped, so a PO
+// made before this rule stays editable. poID is 0 on create.
+func requirePRsNotUsedByWO(ctx context.Context, q pgQuerier, poID int64, prID *int64, prLineIDs []int64) error {
+	rows, err := q.Query(ctx, `
+		SELECT pr.pr_no, w.wo_no
+		FROM purchase_request pr
+		JOIN work_order w ON w.pr_id = pr.id AND w.status NOT IN ('CANCELLED','REJECTED')
+		WHERE (pr.id = $2 OR pr.id IN (SELECT pr_id FROM purchase_request_line WHERE id = ANY($3)))
+		  AND NOT EXISTS (SELECT 1 FROM purchase_order o WHERE o.id = $1 AND o.pr_id = pr.id)
+		  AND NOT EXISTS (SELECT 1 FROM purchase_order_line l JOIN purchase_request_line rl ON rl.id = l.pr_line_id
+		                  WHERE l.po_id = $1 AND rl.pr_id = pr.id)
+		LIMIT 1`, poID, prID, prLineIDs)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	if rows.Next() {
+		var prNo, woNo string
+		if err := rows.Scan(&prNo, &woNo); err != nil {
+			return err
+		}
+		return fiber.NewError(fiber.StatusBadRequest, fmt.Sprintf("%s ถูกนำไปเปิดหนังสือสั่งจ้าง %s แล้ว จึงเปิดใบสั่งซื้อไม่ได้", prNo, woNo))
+	}
+	return rows.Err()
+}
+
+// poLinePRLineIDs lists the pr_line_id of the payload lines that have one.
+func poLinePRLineIDs(lines []models.CreatePOLine) []int64 {
+	ids := []int64{}
+	for _, l := range lines {
+		if l.PRLineID != nil {
+			ids = append(ids, *l.PRLineID)
+		}
+	}
+	return ids
+}
+
 // GetAvailablePRs godoc
 // @Summary      List PRs eligible to be linked to a new PO
 // @Description  Each row also carries project_code and project_name (LEFT JOIN project; null when the PR has no project) and memo_id/memo_no (project Memo) or memo_pd_id/memo_pd_no (Memo PD, Production) — null when the PR has none. Returns COMPLETED and PARTIALLY_FILLED PRs that still have at least one line with remaining (qty_requested - qty_reserved - qty_ordered) > 0 — same rule as GET /po/pr-lines/{pr_id}. A PR can appear here even if it already has an active PO — split ordering lets the same PR line be divided across multiple POs/suppliers as long as some quantity is left; see GET /po/pr-lines/{pr_id} for the per-line remaining breakdown.
@@ -1910,6 +1951,9 @@ func (h *POHandler) Update(c *fiber.Ctx) error {
 	}
 	projectCode, requestedBy, warehouseCode, prJobCode, prLineCostSubgroup, effectiveOrderType, err := h.resolvePOAutoFields(ctx, req.PRID, orderType, req.ProjectCode, req.RequestedBy, req.WarehouseCode, req.Lines)
 	if err != nil {
+		return err
+	}
+	if err := requirePRsNotUsedByWO(ctx, h.db, poID, req.PRID, poLinePRLineIDs(req.Lines)); err != nil {
 		return err
 	}
 	deptCode, err := h.resolvePODeptCode(ctx, req.PRID, req.DeptCode)
@@ -2342,6 +2386,17 @@ func (h *POHandler) EditApprovedPO(c *fiber.Ctx) error {
 	// wins). This endpoint does not otherwise validate pr_line_id belongs to a specific PR
 	// (pre-existing behavior, unrelated to this fix) — so this map is simply built from
 	// whatever pr_line_ids are referenced, not scoped to a single pr_id.
+	{
+		ids := []int64{}
+		for _, l := range req.Lines {
+			if l.PRLineID != nil {
+				ids = append(ids, *l.PRLineID)
+			}
+		}
+		if err := requirePRsNotUsedByWO(context.Background(), h.db, poID, nil, ids); err != nil {
+			return err
+		}
+	}
 	prLineCostSubgroup := map[int64]*int64{}
 	{
 		prLineIDs := make([]int64, 0, len(req.Lines))
@@ -2936,6 +2991,15 @@ func (h *POHandler) AddLines(c *fiber.Ctx) error {
 			return fiber.NewError(fiber.StatusBadRequest, fmt.Sprintf("lines[%d]: PO is not linked to a PR, pr_line_id not allowed", i))
 		}
 		newRefs = append(newRefs, poLinePRRef{PRLineID: l.PRLineID, Qty: l.QtyOrdered})
+	}
+	{
+		ids := []int64{}
+		for _, r := range newRefs {
+			ids = append(ids, *r.PRLineID)
+		}
+		if err := requirePRsNotUsedByWO(ctx, tx, poID, nil, ids); err != nil {
+			return err
+		}
 	}
 	prLineCostSubgroup := map[int64]*int64{}
 	if len(newRefs) > 0 {
