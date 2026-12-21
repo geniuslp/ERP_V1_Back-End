@@ -1234,6 +1234,17 @@ func (h *MemoPDHandler) ForPR(c *fiber.Ctx) error {
 		  FROM memo_pd m
 		  LEFT JOIN project p ON p.project_code = m.project_code
 		 WHERE m.status = 'APPROVED' AND ($2 = '' OR m.project_code = $2)
+			   -- hide a Memo PD once every item is on a live PR (not CANCELLED, not soft-deleted) ...
+			   AND (NOT EXISTS (SELECT 1 FROM memo_pd_item i WHERE i.memo_pd_id = m.id)
+			        OR EXISTS (SELECT 1 FROM memo_pd_item i WHERE i.memo_pd_id = m.id
+			                      AND NOT EXISTS (SELECT 1 FROM purchase_request_line prl
+			                                        JOIN purchase_request pr ON pr.id = prl.pr_id
+			                                       WHERE prl.memo_pd_item_id = i.id AND pr.status <> 'CANCELLED' AND pr.deleted_at IS NULL
+			                  )))
+			   -- ... or when a live PR references it without any item link (legacy whole-document link)
+			   AND NOT EXISTS (SELECT 1 FROM purchase_request pr
+			                    WHERE pr.memo_pd_id = m.id AND pr.status <> 'CANCELLED' AND pr.deleted_at IS NULL
+			                      AND NOT EXISTS (SELECT 1 FROM purchase_request_line x WHERE x.pr_id = pr.id AND x.memo_pd_item_id IS NOT NULL))
 		   AND ($3 = '' OR m.memo_pd_no ILIKE '%'||$3||'%' OR m.project_code ILIKE '%'||$3||'%' OR p.project_name ILIKE '%'||$3||'%')
 		   AND `+memoPDScopeSQL("$1::bigint")+`
 		 ORDER BY m.id DESC LIMIT 200`, claims.UserID, project, search)

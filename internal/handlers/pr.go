@@ -429,9 +429,9 @@ func (h *PRHandler) createPRTx(ctx context.Context, req models.CreatePRRequest, 
 			deductStock = false // never reserve/deduct warehouse stock for asset/office types
 		}
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO purchase_request_line (pr_id, line_no, mat_code, qty_requested, status, cost_subgroup_id, deduct_stock, remarks, memo_line_id)
-			VALUES ($1,$2,$3,$4,'OPEN',$5,$6,$7,$8)`,
-			prID, line.LineNo, line.MatCode, line.QtyRequested, line.CostSubgroupID, deductStock, line.Remarks, line.MemoLineID,
+			INSERT INTO purchase_request_line (pr_id, line_no, mat_code, qty_requested, status, cost_subgroup_id, deduct_stock, remarks, memo_line_id, memo_pd_item_id)
+			VALUES ($1,$2,$3,$4,'OPEN',$5,$6,$7,$8,$9)`,
+			prID, line.LineNo, line.MatCode, line.QtyRequested, line.CostSubgroupID, deductStock, line.Remarks, line.MemoLineID, line.MemoPDItemID,
 		); err != nil {
 			return 0, "", fiber.NewError(fiber.StatusInternalServerError, "failed to insert line: "+err.Error())
 		}
@@ -1536,18 +1536,19 @@ func (h *PRHandler) Update(c *fiber.Ctx) error {
 			if _, err := tx.Exec(ctx, `
 				UPDATE purchase_request_line
 				SET line_no=$1, qty_requested=$2, cost_subgroup_id=$3, deduct_stock=COALESCE($4::boolean, deduct_stock), remarks=$5, memo_line_id=$6,
+				    memo_pd_item_id=COALESCE($9, memo_pd_item_id),
 				    qty_reserved=0, qty_to_order=$2
 				WHERE id=$7 AND pr_id=$8`,
-				lineNo, line.QtyRequested, line.CostSubgroupID, deductStockPtr, line.Remarks, line.MemoLineID, *line.ID, prID,
+				lineNo, line.QtyRequested, line.CostSubgroupID, deductStockPtr, line.Remarks, line.MemoLineID, *line.ID, prID, line.MemoPDItemID,
 			); err != nil {
 				return fiber.NewError(fiber.StatusInternalServerError, "line update error: "+err.Error())
 			}
 			continue
 		}
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO purchase_request_line (pr_id, line_no, mat_code, qty_requested, status, cost_subgroup_id, deduct_stock, remarks, memo_line_id)
-			VALUES ($1,$2,$3,$4,'OPEN',$5,$6,$7,$8)`,
-			prID, lineNo, line.MatCode, line.QtyRequested, line.CostSubgroupID, deductStock, line.Remarks, line.MemoLineID,
+			INSERT INTO purchase_request_line (pr_id, line_no, mat_code, qty_requested, status, cost_subgroup_id, deduct_stock, remarks, memo_line_id, memo_pd_item_id)
+			VALUES ($1,$2,$3,$4,'OPEN',$5,$6,$7,$8,$9)`,
+			prID, lineNo, line.MatCode, line.QtyRequested, line.CostSubgroupID, deductStock, line.Remarks, line.MemoLineID, line.MemoPDItemID,
 		); err != nil {
 			if pgErr, ok := err.(*pgconn.PgError); ok && pgErr.Code == "23503" {
 				return fiber.NewError(fiber.StatusBadRequest, fmt.Sprintf("lines[%d]: invalid mat_code", i))

@@ -339,6 +339,9 @@ func (h *PRApprovalHandler) GetDetail(c *fiber.Ctx) error {
 		MemoLineID          *int64  `json:"memo_line_id,omitempty"`
 		MemoLineNo          *int    `json:"memo_line_no,omitempty"`
 		MemoLineDescription *string `json:"memo_line_description,omitempty"`
+
+		// Memo PD item this PR line took (null when not from a Memo PD).
+		MemoPDItemID *int64 `json:"memo_pd_item_id,omitempty"`
 	}
 
 	type PRDetail struct {
@@ -460,7 +463,7 @@ func (h *PRApprovalHandler) GetDetail(c *fiber.Ctx) error {
 			prl.cost_subgroup_id,
 			` + costCodeSQL("csub","cj","cg","csg") + ` AS cost_code,
 			csg.subgroup_name AS cost_subgroup_name,
-			prl.memo_line_id, ml.line_no, ml.description
+			prl.memo_line_id, ml.line_no, ml.description, prl.memo_pd_item_id
 		FROM purchase_request_line prl
 		LEFT JOIN memo_line ml ON ml.id = prl.memo_line_id
 		LEFT JOIN material_code mc ON mc.mat_code = prl.mat_code
@@ -488,7 +491,7 @@ func (h *PRApprovalHandler) GetDetail(c *fiber.Ctx) error {
 				&l.MatName, &l.UnitName, &l.BrandName, &l.SpecName,
 				&l.GroupName, &l.SubgroupName,
 				&l.CostSubgroupID, &l.CostCode, &l.CostSubgroupName,
-				&l.MemoLineID, &l.MemoLineNo, &l.MemoLineDescription,
+				&l.MemoLineID, &l.MemoLineNo, &l.MemoLineDescription, &l.MemoPDItemID,
 			); err != nil {
 				log.Printf("❌ lines scan error: %v", err)
 			}

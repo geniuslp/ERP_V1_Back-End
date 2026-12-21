@@ -19899,6 +19899,10 @@ const docTemplate = `{
                     "description": "MemoLineID: optional — the memo_line (of this PR's memo_id) this PR line takes. One memo_line can be\ntaken by only one active PR.",
                     "type": "integer"
                 },
+                "memo_pd_item_id": {
+                    "description": "MemoPDItemID: optional — the memo_pd_item (of this PR's memo_pd_id) this PR line took.",
+                    "type": "integer"
+                },
                 "qty_requested": {
                     "type": "number"
                 },
@@ -22452,6 +22456,10 @@ const docTemplate = `{
                 },
                 "memo_line_id": {
                     "description": "MemoLineID: optional — the memo_line (of this PR's memo_id) this PR line takes. One memo_line can be\ntaken by only one active PR.",
+                    "type": "integer"
+                },
+                "memo_pd_item_id": {
+                    "description": "MemoPDItemID: optional — the memo_pd_item (of this PR's memo_pd_id) this PR line took.",
                     "type": "integer"
                 },
                 "qty_requested": {

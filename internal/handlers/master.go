@@ -1646,6 +1646,56 @@ func requireBrandCode(code string) error {
 	return nil
 }
 
+// unitMismatch is one material row whose unit_name disagrees with the unit master.
+type unitMismatch struct {
+	Index      int // index into the request slice
+	Code       string
+	FileName   string
+	MasterName string
+}
+
+// loadUnitNames returns unit_code -> unit_name from the unit master.
+func (h *MasterHandler) loadUnitNames(ctx context.Context) (map[string]string, error) {
+	rows, err := h.db.Query(ctx, `SELECT unit_code, unit_name FROM unit`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var code, name string
+		if err := rows.Scan(&code, &name); err != nil {
+			return nil, err
+		}
+		out[strings.TrimSpace(code)] = strings.TrimSpace(name)
+	}
+	return out, rows.Err()
+}
+
+// findUnitMismatches checks every row's unit_name against the unit master. A unit_code that is
+// not in the master yet takes the first name the request gives it, so a request that gives the
+// same new code two different names is flagged on the later row. An empty unit_name is not checked.
+// master is updated in place with those new codes.
+func findUnitMismatches(master map[string]string, reqs []models.CreateMaterialRequest) []unitMismatch {
+	var out []unitMismatch
+	for i, req := range reqs {
+		code := strings.TrimSpace(req.UnitCode)
+		name := strings.TrimSpace(req.UnitName)
+		if name == "" {
+			continue
+		}
+		want, exists := master[code]
+		if !exists {
+			master[code] = name
+			continue
+		}
+		if want != name {
+			out = append(out, unitMismatch{Index: i, Code: code, FileName: name, MasterName: want})
+		}
+	}
+	return out
+}
+
 func (h *MasterHandler) CreateMaterial(c *fiber.Ctx) error {
 	req, perr := parseCreateMaterialBody(c)
 	if perr != nil {
@@ -1668,6 +1718,18 @@ func (h *MasterHandler) CreateMaterial(c *fiber.Ctx) error {
 	}
 
 	ctx := context.Background()
+
+	// Refuse a unit_name that contradicts the unit master instead of silently reusing/renaming it.
+	unitNames, err := h.loadUnitNames(ctx)
+	if err != nil {
+		return fiber.NewError(fiber.StatusInternalServerError, "could not save the material, please check the codes and try again")
+	}
+	if bad := findUnitMismatches(unitNames, []models.CreateMaterialRequest{req}); len(bad) > 0 {
+		return fiber.NewError(fiber.StatusUnprocessableEntity, fmt.Sprintf(
+			"รหัสหน่วย %s ในระบบคือ \"%s\" แต่ส่งมาเป็น \"%s\" — ใช้ชื่อหน่วยให้ตรงกับในระบบ หรือใช้รหัสหน่วยใหม่",
+			bad[0].Code, bad[0].MasterName, bad[0].FileName))
+	}
+
 	tx, err := h.db.Begin(ctx)
 	if err != nil {
 		return fiber.NewError(fiber.StatusInternalServerError, "could not save the material, please check the codes and try again")
@@ -1675,9 +1737,11 @@ func (h *MasterHandler) CreateMaterial(c *fiber.Ctx) error {
 	defer tx.Rollback(ctx)
 
 	var unitID int
+	// An existing unit keeps its master name: a material save must never rename a unit
+	// that other materials already share (rename it via PUT /master/units/:id instead).
 	if err = tx.QueryRow(ctx,
 		`INSERT INTO unit (unit_code, unit_name) VALUES ($1, $2)
-		 ON CONFLICT (unit_code) DO UPDATE SET unit_name = EXCLUDED.unit_name
+		 ON CONFLICT (unit_code) DO UPDATE SET unit_name = unit.unit_name
 		 RETURNING id`,
 		req.UnitCode, req.UnitName,
 	).Scan(&unitID); err != nil {
@@ -1834,6 +1898,29 @@ func (h *MasterHandler) BulkCreateMaterial(c *fiber.Ctx) error {
 	}
 
 	ctx := context.Background()
+
+	// Reject the whole file (nothing is saved) if any unit_name contradicts the unit master, or if the
+	// file gives one new unit_code two different names. All offending rows are listed, not just the first.
+	unitNames, err := h.loadUnitNames(ctx)
+	if err != nil {
+		log.Println("❌ load units:", err)
+		return fiber.NewError(fiber.StatusInternalServerError, "could not load units, please try again")
+	}
+	if bad := findUnitMismatches(unitNames, reqs); len(bad) > 0 {
+		const maxShown = 30
+		lines := make([]string, 0, maxShown+1)
+		for n, b := range bad {
+			if n == maxShown {
+				lines = append(lines, fmt.Sprintf("… และอีก %d แถว", len(bad)-maxShown))
+				break
+			}
+			lines = append(lines, fmt.Sprintf("แถว %d: รหัสหน่วย %s ในระบบคือ \"%s\" แต่ไฟล์ใส่ \"%s\"",
+				b.Index+2, b.Code, b.MasterName, b.FileName))
+		}
+		return fiber.NewError(fiber.StatusUnprocessableEntity,
+			fmt.Sprintf("ไม่บันทึก: ชื่อหน่วยไม่ตรงกับในระบบ %d แถว — %s", len(bad), strings.Join(lines, "; ")))
+	}
+
 	tx, err := h.db.Begin(ctx)
 	if err != nil {
 		log.Println("❌ Begin tx:", err)
@@ -1870,9 +1957,11 @@ func (h *MasterHandler) BulkCreateMaterial(c *fiber.Ctx) error {
 		// unit
 		unitID, ok := unitCache[req.UnitCode]
 		if !ok {
+			// Existing unit keeps its master name (see CreateMaterial): the file's unit_name
+			// is only used when the unit_code is new.
 			if err = tx.QueryRow(ctx,
 				`INSERT INTO unit (unit_code, unit_name) VALUES ($1, $2)
-				 ON CONFLICT (unit_code) DO UPDATE SET unit_name = EXCLUDED.unit_name
+				 ON CONFLICT (unit_code) DO UPDATE SET unit_name = unit.unit_name
 				 RETURNING id`,
 				req.UnitCode, req.UnitName,
 			).Scan(&unitID); err != nil {

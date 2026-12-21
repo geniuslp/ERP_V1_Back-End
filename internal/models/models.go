@@ -1019,6 +1019,8 @@ type CreatePRLine struct {
 	// MemoLineID: optional — the memo_line (of this PR's memo_id) this PR line takes. One memo_line can be
 	// taken by only one active PR.
 	MemoLineID *int64 `json:"memo_line_id,omitempty"`
+	// MemoPDItemID: optional — the memo_pd_item (of this PR's memo_pd_id) this PR line took.
+	MemoPDItemID *int64 `json:"memo_pd_item_id,omitempty"`
 }
 
 // UpdatePRRequest edits a PR's header and lines. Only allowed while status='DRAFT' (including
@@ -1061,6 +1063,8 @@ type UpdatePRLine struct {
 	// MemoLineID: optional — the memo_line (of this PR's memo_id) this PR line takes. One memo_line can be
 	// taken by only one active PR.
 	MemoLineID *int64 `json:"memo_line_id,omitempty"`
+	// MemoPDItemID: optional — the memo_pd_item (of this PR's memo_pd_id) this PR line took.
+	MemoPDItemID *int64 `json:"memo_pd_item_id,omitempty"`
 }
 
 // ─── Purchase Order ───────────────────────────────────────────────────────────
