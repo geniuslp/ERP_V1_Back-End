@@ -1856,3 +1856,3339 @@ index on project_id
   `cost_code_handler.go`) — nothing at DB level stops flipping a subgroup that already has a budget row.
 - Read by `CostBudgetDetail` (`po_cost_budget_detail.go`) via LEFT JOIN. **No endpoint writes it yet.**
 - Constraint names, trigger function body and index name were taken from the DDL proposed in the session, not re-read from `pg_constraint`/`pg_trigger`.
+
+### 🆕 2026-12 — push_subscription, admin push menu, memo number prefixes, PR one-use rule
+
+**`push_subscription`** (057) — Web Push devices, one row per browser / device.
+`id, user_id → users (ON DELETE CASCADE), endpoint (UNIQUE), p256dh, auth, user_agent varchar(300), created_at timestamp`.
+The endpoint moves to whoever signs in on that browser; a row is deleted when the push service answers 404/410.
+Logout does not delete it.
+
+**Menu `MENU_ADMIN_PUSH_DEVICES`** (118) — child of `MENU_ADMIN`, path `/admin/push-devices`. read = list, write = send a test.
+Granted to role `ADMIN_CENTER`. Test acknowledgements are kept in API memory only (no table).
+
+**`purchase_request_line.memo_pd_item_id`** (117) — `→ memo_pd_item(id) ON DELETE SET NULL`: which Memo PD item the PR line took.
+
+**Memo numbers** (116) — project Memo `MPJyymm-NNNN` (was `MEMPJ`), Memo PD `MPDyyyymm-NNNN` (was `MEMPD`); digits unchanged.
+Copies of the number: `approval_request.doc_no`, `payment_log.doc_no`, `notification.doc_no` / `message`,
+`memo_line_reduction.reason`. `erp_audit_log` keeps the old text.
+
+**PR is used by a PO or a work order, never both** (no schema change) — `work_order.pr_id` (WO not CANCELLED / REJECTED)
+blocks a PO; `purchase_order.pr_id` / `pr_line_id` (active PO) blocks a WO. A WO shows the linked PR's `pr_attachment`
+files read-only (not copied into `work_order_attachment`).
+
+
+---
+
+<!-- SCHEMA:BEGIN (generated from the dev database, do not edit by hand) -->
+## Schema reference — all 151 tables
+
+Generated 2026-12-22 from the dev database (information only; UAT/PROD may lag behind). Where this section and the notes above disagree, this section is the newer one for columns and constraints.
+
+### ap_override_log (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO | nextval('ap_override_log_id_seq'::regclass) |
+| doc_type | character varying(10) | NO |  |
+| doc_id | bigint | NO |  |
+| bill_id | bigint | YES |  |
+| action | character varying(30) | NO |  |
+| reason | text | NO |  |
+| created_by | bigint | YES |  |
+| created_at | timestamp with time zone | NO | now() |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- CHECK (((doc_type)::text = ANY ((ARRAY['PO'::character varying, 'WO'::character varying, 'PC'::character varying])::text[])))
+
+### approval_config (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| doc_type | character varying(30) | NO |  |
+| step_no | integer | NO |  |
+| step_name | character varying(200) | NO |  |
+| approver_role_id | bigint | YES |  |
+| min_amount | numeric(18,4) | YES |  |
+| max_amount | numeric(18,4) | YES |  |
+| is_active | boolean | NO | true |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (doc_type, step_no)
+- FOREIGN KEY (approver_role_id) REFERENCES roles(id)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (updated_by) REFERENCES users(id)
+
+### approval_delegation (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| doc_type | character varying(30) | YES |  |
+| user_id | bigint | NO |  |
+| reason | text | YES |  |
+| created_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (user_id) REFERENCES users(id)
+
+### approval_doc_types (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| doc_type | character varying(30) | NO |  |
+| doc_label | character varying(200) | NO |  |
+| is_active | boolean | NO | true |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+| table_name | character varying(50) | YES |  |
+| id_column | character varying(50) | YES | 'id'::character varying |
+| status_column | character varying(50) | YES | 'status'::character varying |
+| approved_value | character varying(30) | YES | 'APPROVED'::character varying |
+| rejected_value | character varying(30) | YES | 'REJECTED'::character varying |
+| status_log_table | character varying(50) | YES |  |
+| status_log_fk_column | character varying(50) | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (doc_type)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (updated_by) REFERENCES users(id)
+
+### approval_limit (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| user_id | bigint | NO |  |
+| doc_type | character varying(30) | NO |  |
+| max_amount | numeric(18,2) | YES | 0 |
+| created_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (user_id, doc_type)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+- CHECK (((doc_type)::text = ANY ((ARRAY['PO'::character varying, 'PETTY_CASH'::character varying, 'WO'::character varying])::text[])))
+- CHECK ((max_amount >= (0)::numeric))
+
+### approval_log (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| approval_id | bigint | NO |  |
+| doc_type | character varying(30) | NO |  |
+| doc_id | bigint | NO |  |
+| doc_no | character varying(30) | NO |  |
+| step_no | integer | NO |  |
+| action | character varying(20) | NO |  |
+| action_by | bigint | NO |  |
+| action_at | timestamp without time zone | NO | now() |
+| comments | text | YES |  |
+| old_status | character varying(20) | YES |  |
+| new_status | character varying(20) | YES |  |
+| ip_address | inet | YES |  |
+| user_agent | text | YES |  |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (action_by) REFERENCES users(id)
+- FOREIGN KEY (approval_id) REFERENCES approval_request(id)
+- CHECK (((action)::text = ANY (ARRAY['SUBMIT'::text, 'APPROVE'::text, 'REJECT'::text, 'RETURN'::text, 'CANCEL'::text, 'ESCALATE'::text, 'COMMENT'::text])))
+
+### approval_request (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| doc_type | character varying(30) | NO |  |
+| doc_id | bigint | NO |  |
+| doc_no | character varying(30) | NO |  |
+| step_no | integer | NO |  |
+| requested_by | bigint | NO |  |
+| assigned_to | bigint | YES |  |
+| status | character varying(20) | NO | 'PENDING'::character varying |
+| due_date | date | YES |  |
+| amount | numeric(18,4) | YES |  |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (assigned_to) REFERENCES users(id)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (requested_by) REFERENCES users(id)
+- FOREIGN KEY (updated_by) REFERENCES users(id)
+- CHECK (((status)::text = ANY (ARRAY['PENDING'::text, 'APPROVED'::text, 'REJECTED'::text, 'CANCELLED'::text, 'ESCALATED'::text])))
+
+### asset (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| asset_no | character varying(40) | NO |  |
+| mat_code | character varying(20) | NO |  |
+| category_id | smallint | NO |  |
+| serial_no | character varying(100) | YES |  |
+| brand_model | character varying(200) | YES |  |
+| warehouse_code | character varying(20) | YES |  |
+| location_code | character varying(20) | YES |  |
+| project_code | character varying(20) | YES |  |
+| custodian_user_id | bigint | YES |  |
+| status | character varying(20) | NO | 'IN_STOCK'::character varying |
+| po_id | bigint | YES |  |
+| po_line_id | bigint | YES |  |
+| acquired_date | date | YES |  |
+| cost | numeric(18,2) | YES |  |
+| remark | text | YES |  |
+| created_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_at | timestamp without time zone | NO | now() |
+| updated_by | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (asset_no)
+- FOREIGN KEY (category_id) REFERENCES asset_category(id)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (custodian_user_id) REFERENCES users(id)
+- FOREIGN KEY (location_code) REFERENCES location(location_code)
+- FOREIGN KEY (mat_code) REFERENCES material_code(mat_code)
+- FOREIGN KEY (po_id) REFERENCES purchase_order(id)
+- FOREIGN KEY (po_line_id) REFERENCES purchase_order_line(id)
+- FOREIGN KEY (project_code) REFERENCES project(project_code)
+- FOREIGN KEY (updated_by) REFERENCES users(id)
+- FOREIGN KEY (warehouse_code) REFERENCES warehouse(warehouse_code)
+- CHECK (((cost IS NULL) OR (cost >= (0)::numeric)))
+- CHECK (((warehouse_code IS NULL) <> (project_code IS NULL)))
+- CHECK (((status)::text = ANY ((ARRAY['IN_STOCK'::character varying, 'IN_USE'::character varying, 'REPAIR'::character varying, 'LOST'::character varying, 'DISPOSED'::character varying])::text[])))
+
+### asset_category (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | smallint | NO |  |
+| code | character varying(30) | NO |  |
+| name | character varying(100) | NO |  |
+| order_type | character varying(30) | YES |  |
+| sort_order | smallint | NO | 0 |
+| is_active | boolean | NO | true |
+
+- PRIMARY KEY (id)
+- UNIQUE (code)
+- UNIQUE (order_type)
+
+### asset_movement (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| asset_id | bigint | NO |  |
+| action | character varying(20) | NO |  |
+| from_warehouse_code | character varying(20) | YES |  |
+| to_warehouse_code | character varying(20) | YES |  |
+| from_location_code | character varying(20) | YES |  |
+| to_location_code | character varying(20) | YES |  |
+| from_project_code | character varying(20) | YES |  |
+| to_project_code | character varying(20) | YES |  |
+| from_custodian_id | bigint | YES |  |
+| to_custodian_id | bigint | YES |  |
+| from_status | character varying(20) | YES |  |
+| to_status | character varying(20) | YES |  |
+| remark | text | YES |  |
+| moved_at | timestamp without time zone | NO | now() |
+| moved_by | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (asset_id) REFERENCES asset(id) ON DELETE CASCADE
+- FOREIGN KEY (moved_by) REFERENCES users(id)
+- CHECK (((action)::text = ANY ((ARRAY['CREATE'::character varying, 'UPDATE'::character varying])::text[])))
+
+### asset_number_counter (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| mat_code | character varying(20) | NO |  |
+| last_seq | integer | NO |  |
+
+- PRIMARY KEY (mat_code)
+- FOREIGN KEY (mat_code) REFERENCES material_code(mat_code)
+- CHECK ((last_seq >= 0))
+
+### borrow (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| borrow_no | character varying(30) | NO |  |
+| borrow_type | character varying(20) | NO | 'BORROW'::character varying |
+| warehouse_code | character varying(20) | NO |  |
+| borrower_id | bigint | NO |  |
+| location_code | character varying(20) | YES |  |
+| borrow_date | date | NO | CURRENT_DATE |
+| expected_return | date | YES |  |
+| actual_return | date | YES |  |
+| status | character varying(20) | NO | 'OPEN'::character varying |
+| remarks | text | YES |  |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | NO |  |
+| updated_by | bigint | YES |  |
+| purpose | text | YES |  |
+| approved_by | bigint | YES |  |
+| approved_at | timestamp without time zone | YES |  |
+| project_code | character varying(50) | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (borrow_no)
+- FOREIGN KEY (approved_by) REFERENCES users(id)
+- FOREIGN KEY (borrower_id) REFERENCES users(id)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (location_code) REFERENCES location(location_code)
+- FOREIGN KEY (updated_by) REFERENCES users(id)
+- FOREIGN KEY (warehouse_code) REFERENCES warehouse(warehouse_code)
+- CHECK (((status)::text = ANY (ARRAY['DRAFT'::text, 'PENDING_APPROVAL'::text, 'APPROVED'::text, 'REJECTED'::text, 'BORROWED'::text, 'RETURNED'::text, 'PARTIALLY_RETURNED'::text, 'CANCELLED'::text])))
+- CHECK (((borrow_type)::text = ANY (ARRAY['BORROW'::text, 'RETURN'::text])))
+
+### borrow_line (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| borrow_id | bigint | NO |  |
+| mat_code | character varying(20) | NO |  |
+| mat_type | character varying(20) | NO | 'RETURNABLE'::character varying |
+| qty_borrowed | numeric(18,4) | NO |  |
+| qty_returned | numeric(18,4) | NO | 0 |
+| condition_out | character varying(50) | YES |  |
+| condition_in | character varying(50) | YES |  |
+| remarks | text | YES |  |
+| stock_item_id | bigint | YES |  |
+| location_code | character varying(20) | YES |  |
+| qty_requested | numeric(18,4) | YES |  |
+| qty_approved | numeric(18,4) | YES |  |
+| line_no | integer | YES |  |
+| unit | character varying(50) | YES |  |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (borrow_id) REFERENCES borrow(id) ON DELETE CASCADE
+- FOREIGN KEY (mat_code) REFERENCES material_code(mat_code) DEFERRABLE
+- FOREIGN KEY (stock_item_id) REFERENCES stock_item(id) ON DELETE RESTRICT
+- CHECK (((condition_in)::text = ANY (ARRAY['GOOD'::text, 'FAIR'::text, 'DAMAGED'::text])))
+- CHECK (((condition_out)::text = ANY (ARRAY['GOOD'::text, 'FAIR'::text, 'DAMAGED'::text])))
+- CHECK (((mat_type)::text = ANY (ARRAY['RETURNABLE'::text, 'CONSUMABLE'::text])))
+- CHECK ((qty_borrowed > (0)::numeric))
+
+### borrow_status_log (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| borrow_id | bigint | NO |  |
+| from_status | character varying(30) | YES |  |
+| to_status | character varying(30) | NO |  |
+| changed_by | bigint | NO |  |
+| changed_at | timestamp without time zone | NO | now() |
+| remarks | text | YES |  |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (borrow_id) REFERENCES borrow(id) ON DELETE CASCADE
+- FOREIGN KEY (changed_by) REFERENCES users(id)
+
+### brand (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | integer | NO | nextval('brand_id_seq'::regclass) |
+| brand_code | character varying(10) | NO |  |
+| spec_id | integer | NO |  |
+| brand_name | character varying(100) | NO |  |
+| is_active | boolean | NO | true |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (brand_code, spec_id)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (spec_id) REFERENCES spec_size(id)
+- FOREIGN KEY (updated_by) REFERENCES users(id)
+
+### cost_group (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | integer | NO | nextval('cost_group_id_seq'::regclass) |
+| job_id | integer | NO |  |
+| group_code | character varying(5) | NO |  |
+| group_name | character varying(100) | NO |  |
+| is_active | boolean | NO | true |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (job_id, group_code)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (job_id) REFERENCES cost_job(id)
+- FOREIGN KEY (updated_by) REFERENCES users(id)
+
+### cost_job (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | integer | NO | nextval('cost_job_id_seq'::regclass) |
+| subject_id | integer | NO |  |
+| job_code | character varying(5) | NO |  |
+| job_name | character varying(100) | NO |  |
+| is_active | boolean | NO | true |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (subject_id, job_code)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (subject_id) REFERENCES cost_subject(id)
+- FOREIGN KEY (updated_by) REFERENCES users(id)
+
+### cost_subgroup (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | integer | NO | nextval('cost_subgroup_id_seq'::regclass) |
+| group_id | integer | NO |  |
+| subgroup_code | character varying(5) | NO |  |
+| subgroup_name | character varying(100) | YES |  |
+| is_active | boolean | NO | true |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+| is_head | boolean | NO | false |
+| is_major | boolean | NO | false |
+
+- PRIMARY KEY (id)
+- UNIQUE (group_id, subgroup_code)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (group_id) REFERENCES cost_group(id)
+- FOREIGN KEY (updated_by) REFERENCES users(id)
+- CHECK ((NOT (is_major AND is_head)))
+
+### cost_subject (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | integer | NO | nextval('cost_subject_id_seq'::regclass) |
+| subject_code | character varying(5) | NO |  |
+| subject_name | character varying(100) | NO |  |
+| is_active | boolean | NO | true |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (subject_code)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (updated_by) REFERENCES users(id)
+
+### customer (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| cus_id | integer | NO | nextval('customer_cus_id_seq'::regclass) |
+| customer_code | character varying(20) | NO |  |
+| customer_name | character varying(255) | NO |  |
+| address | text | YES |  |
+| contact | text | YES |  |
+| credit_term | character varying(50) | YES |  |
+| remarks | text | YES |  |
+| is_active | boolean | NO | true |
+| created_at | timestamp with time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_at | timestamp with time zone | NO | now() |
+| tel | character varying(50) | YES |  |
+| updated_by | bigint | YES |  |
+| contact_phone | character varying(50) | YES |  |
+| tax_id | character varying(20) | YES |  |
+
+- PRIMARY KEY (cus_id)
+- UNIQUE (customer_code)
+- FOREIGN KEY (updated_by) REFERENCES users(id)
+
+### departments (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| dept_code | character varying(50) | NO |  |
+| dept_name | character varying(200) | NO |  |
+| is_active | boolean | NO | true |
+| sort_order | integer | NO | 0 |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| short_code | character varying(10) | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (dept_code)
+
+### dept_menu_permissions (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| menu_id | bigint | NO |  |
+| can_read | boolean | NO | false |
+| can_write | boolean | NO | false |
+| can_update | boolean | NO | false |
+| can_delete | boolean | NO | false |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+| dept_code | character varying(50) | NO |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (dept_code, menu_id)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (dept_code) REFERENCES departments(dept_code) ON UPDATE CASCADE
+- FOREIGN KEY (menu_id) REFERENCES menus(id) ON DELETE CASCADE
+- FOREIGN KEY (updated_by) REFERENCES users(id)
+
+### doc_number_counter (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| prefix | text | NO |  |
+| year_month | text | NO |  |
+| last_seq | integer | NO | 0 |
+
+- PRIMARY KEY (prefix, year_month)
+
+### erp_audit_log (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| table_name | character varying(100) | NO |  |
+| record_id | bigint | NO |  |
+| action | character varying(10) | NO |  |
+| changed_by | bigint | YES |  |
+| changed_at | timestamp without time zone | NO | now() |
+| old_data | jsonb | YES |  |
+| new_data | jsonb | YES |  |
+| session_info | jsonb | YES |  |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (changed_by) REFERENCES users(id)
+- CHECK (((action)::text = ANY (ARRAY['INSERT'::text, 'UPDATE'::text, 'DELETE'::text])))
+
+### erp_issue (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO | nextval('erp_issue_id_seq'::regclass) |
+| issue_no | character varying(30) | NO |  |
+| issue_type | character varying(20) | NO |  |
+| menu_code | character varying(100) | YES |  |
+| module_name | character varying(200) | YES |  |
+| title | character varying(200) | NO |  |
+| detail | text | NO |  |
+| status | character varying(30) | NO | 'PENDING'::character varying |
+| reported_by | bigint | NO |  |
+| reported_at | timestamp without time zone | NO | now() |
+| approver_id | bigint | YES |  |
+| admin_remark | text | YES |  |
+| handled_by | bigint | YES |  |
+| handled_at | timestamp without time zone | YES |  |
+| updated_at | timestamp without time zone | NO | now() |
+
+- PRIMARY KEY (id)
+- UNIQUE (issue_no)
+- FOREIGN KEY (approver_id) REFERENCES users(id)
+- FOREIGN KEY (handled_by) REFERENCES users(id)
+- FOREIGN KEY (menu_code) REFERENCES menus(menu_code) ON UPDATE CASCADE ON DELETE SET NULL
+- FOREIGN KEY (reported_by) REFERENCES users(id)
+- CHECK (((((issue_type)::text = 'NEW_MODULE'::text) AND (module_name IS NOT NULL) AND (approver_id IS NOT NULL)) OR (((issue_type)::text <> 'NEW_MODULE'::text) AND (menu_code IS NOT NULL))))
+- CHECK (((status)::text = ANY ((ARRAY['PENDING_APPROVAL'::character varying, 'REJECTED'::character varying, 'PENDING'::character varying, 'IN_PROGRESS'::character varying, 'PREVIEW'::character varying, 'RESOLVED'::character varying, 'CLOSED'::character varying])::text[])))
+- CHECK (((issue_type)::text = ANY ((ARRAY['BUG'::character varying, 'USAGE'::character varying, 'IMPROVE'::character varying, 'NEW_MODULE'::character varying])::text[])))
+
+### erp_issue_attachment (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO | nextval('erp_issue_attachment_id_seq'::regclass) |
+| issue_id | bigint | NO |  |
+| file_name | character varying(255) | NO |  |
+| file_path | text | NO |  |
+| file_size | bigint | YES |  |
+| file_type | character varying(100) | YES |  |
+| uploaded_by | bigint | YES |  |
+| uploaded_at | timestamp without time zone | NO | now() |
+| log_id | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (issue_id) REFERENCES erp_issue(id) ON DELETE CASCADE
+- FOREIGN KEY (log_id) REFERENCES erp_issue_status_log(id) ON DELETE CASCADE
+- FOREIGN KEY (uploaded_by) REFERENCES users(id)
+
+### erp_issue_number_counter (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| year_month | character varying(6) | NO |  |
+| last_seq | integer | NO | 0 |
+
+- PRIMARY KEY (year_month)
+
+### erp_issue_status_log (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO | nextval('erp_issue_status_log_id_seq'::regclass) |
+| issue_id | bigint | NO |  |
+| from_status | character varying(30) | YES |  |
+| to_status | character varying(30) | NO |  |
+| changed_by | bigint | YES |  |
+| changed_at | timestamp without time zone | NO | now() |
+| remarks | text | YES |  |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (changed_by) REFERENCES users(id)
+- FOREIGN KEY (issue_id) REFERENCES erp_issue(id) ON DELETE CASCADE
+
+### grn (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| grn_no | character varying(30) | NO |  |
+| grn_date | date | NO | CURRENT_DATE |
+| po_id | bigint | NO |  |
+| warehouse_code | character varying(20) | NO |  |
+| delivery_note | character varying(100) | YES |  |
+| status | character varying(20) | NO | 'DRAFT'::character varying |
+| quality_status | character varying(20) | NO | 'PENDING'::character varying |
+| received_by | bigint | NO |  |
+| confirmed_by | bigint | YES |  |
+| confirmed_at | timestamp without time zone | YES |  |
+| remarks | text | YES |  |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+| score_quality | smallint | YES |  |
+| score_quantity | smallint | YES |  |
+| score_ontime | smallint | YES |  |
+| score_notes | text | YES |  |
+| supplier_id | integer | YES |  |
+| invoice_no | character varying(100) | YES |  |
+| delivery_date | date | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (grn_no)
+- FOREIGN KEY (supplier_id) REFERENCES supplier(id)
+- FOREIGN KEY (confirmed_by) REFERENCES users(id)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (po_id) REFERENCES purchase_order(id)
+- FOREIGN KEY (received_by) REFERENCES users(id)
+- FOREIGN KEY (updated_by) REFERENCES users(id)
+- FOREIGN KEY (warehouse_code) REFERENCES warehouse(warehouse_code)
+- CHECK (((quality_status)::text = ANY (ARRAY['PENDING'::text, 'PASSED'::text, 'FAILED'::text, 'PARTIAL'::text])))
+- CHECK (((score_ontime IS NULL) OR ((score_ontime >= 1) AND (score_ontime <= 5))))
+- CHECK (((score_quality IS NULL) OR ((score_quality >= 1) AND (score_quality <= 5))))
+- CHECK (((score_quantity IS NULL) OR ((score_quantity >= 1) AND (score_quantity <= 5))))
+- CHECK (((status)::text = ANY (ARRAY['DRAFT'::text, 'CONFIRMED'::text, 'POSTED'::text])))
+
+### grn_line (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| grn_id | bigint | NO |  |
+| line_no | integer | NO |  |
+| po_line_id | bigint | NO |  |
+| mat_code | character varying(20) | NO |  |
+| zone_id | integer | YES |  |
+| qty_received | numeric(18,4) | NO |  |
+| qty_accepted | numeric(18,4) | NO | 0 |
+| qty_rejected | numeric(18,4) | NO | 0 |
+| quality_remarks | text | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (grn_id, line_no)
+- FOREIGN KEY (grn_id) REFERENCES grn(id) ON DELETE CASCADE
+- FOREIGN KEY (mat_code) REFERENCES material_code(mat_code) DEFERRABLE
+- FOREIGN KEY (po_line_id) REFERENCES purchase_order_line(id)
+- FOREIGN KEY (zone_id) REFERENCES storage_zone(id)
+- CHECK ((qty_received >= (0)::numeric))
+
+### howto_section (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO | nextval('howto_section_id_seq'::regclass) |
+| name | character varying(200) | NO |  |
+| description | text | YES |  |
+| menu_code | character varying(100) | YES |  |
+| sort_order | integer | NO | 0 |
+| is_active | boolean | NO | true |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (menu_code) REFERENCES menus(menu_code) ON UPDATE CASCADE ON DELETE RESTRICT
+- FOREIGN KEY (updated_by) REFERENCES users(id)
+
+### howto_video (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO | nextval('howto_video_id_seq'::regclass) |
+| section_id | bigint | NO |  |
+| title | character varying(200) | NO |  |
+| description | text | YES |  |
+| file_path | text | NO |  |
+| original_name | text | YES |  |
+| mime_type | character varying(100) | YES |  |
+| size_bytes | bigint | YES |  |
+| sort_order | integer | NO | 0 |
+| created_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (section_id) REFERENCES howto_section(id) ON DELETE CASCADE
+
+### ic_po_receive_document (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO | nextval('ic_po_receive_document_id_seq'::regclass) |
+| po_id | bigint | NO |  |
+| tax_invoice_no | character varying(50) | YES |  |
+| tax_invoice_date | date | YES |  |
+| temp_delivery_no | character varying(50) | YES |  |
+| temp_delivery_date | date | YES |  |
+| credit_days | integer | YES |  |
+| due_date | date | YES |  |
+| exchange_rate | numeric(18,6) | YES |  |
+| remarks | text | YES |  |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+| receive_no | character varying(30) | YES |  |
+| score_quality | numeric | YES |  |
+| score_quantity | numeric | YES |  |
+| score_ontime | numeric | YES |  |
+| score_notes | text | YES |  |
+| rated_at | timestamp with time zone | YES |  |
+| rated_by | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (po_id) REFERENCES purchase_order(id)
+- CHECK ((((score_quality IS NULL) OR ((score_quality >= (1)::numeric) AND (score_quality <= (5)::numeric))) AND ((score_quantity IS NULL) OR ((score_quantity >= (1)::numeric) AND (score_quantity <= (5)::numeric))) AND ((score_ontime IS NULL) OR ((score_ontime >= (1)::numeric) AND (score_ontime <= (5)::numeric)))))
+
+### ic_po_return_document (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| po_id | bigint | NO |  |
+| return_no | character varying(30) | NO |  |
+| return_date | date | NO | (timezone('Asia/Bangkok'::text, now()))::date |
+| remarks | text | YES |  |
+| created_by | bigint | YES |  |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+
+- PRIMARY KEY (id)
+- UNIQUE (return_no)
+- FOREIGN KEY (po_id) REFERENCES purchase_order(id)
+
+### ic_po_return_line (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| return_id | bigint | NO |  |
+| line_no | integer | NO |  |
+| po_line_id | bigint | NO |  |
+| mat_code | character varying(30) | NO |  |
+| cost_subgroup_id | bigint | YES |  |
+| return_qty | numeric(18,4) | NO |  |
+| remarks | text | YES |  |
+| created_at | timestamp without time zone | NO | now() |
+
+- PRIMARY KEY (id)
+- UNIQUE (return_id, line_no)
+- FOREIGN KEY (cost_subgroup_id) REFERENCES cost_subgroup(id)
+- FOREIGN KEY (po_line_id) REFERENCES purchase_order_line(id)
+- FOREIGN KEY (return_id) REFERENCES ic_po_return_document(id)
+- CHECK ((return_qty > (0)::numeric))
+
+### ic_project_cost_item (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO | nextval('ic_project_cost_item_id_seq'::regclass) |
+| project_code | character varying(20) | NO |  |
+| mat_code | character varying(20) | NO |  |
+| cost_subgroup_id | bigint | NO |  |
+| item_name | character varying(255) | YES |  |
+| unit | character varying(50) | YES |  |
+| qty_on_hand | numeric(18,4) | NO | 0 |
+| last_unit_cost | numeric(18,4) | NO | 0 |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+
+- PRIMARY KEY (id)
+- UNIQUE (project_code, mat_code, cost_subgroup_id)
+- FOREIGN KEY (cost_subgroup_id) REFERENCES cost_subgroup(id)
+
+### ic_project_cost_item_transaction (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO | nextval('ic_project_cost_item_transaction_id_seq'::regclass) |
+| project_cost_item_id | bigint | NO |  |
+| po_id | bigint | YES |  |
+| po_line_id | bigint | YES |  |
+| qty | numeric(18,4) | NO |  |
+| qty_before | numeric(18,4) | NO |  |
+| qty_after | numeric(18,4) | NO |  |
+| unit_cost | numeric(18,4) | NO |  |
+| txn_date | date | NO | CURRENT_DATE |
+| created_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| remarks | text | YES |  |
+| receive_document_id | bigint | YES |  |
+| movement_id | bigint | YES |  |
+| movement_line_id | bigint | YES |  |
+| ref_type | character varying(20) | NO | 'PO'::character varying |
+| pr_id | bigint | YES |  |
+| pr_line_id | bigint | YES |  |
+| return_document_id | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (movement_id) REFERENCES ic_project_movement(id)
+- FOREIGN KEY (movement_line_id) REFERENCES ic_project_movement_line(id)
+- FOREIGN KEY (po_id) REFERENCES purchase_order(id)
+- FOREIGN KEY (po_line_id) REFERENCES purchase_order_line(id)
+- FOREIGN KEY (pr_id) REFERENCES purchase_request(id)
+- FOREIGN KEY (pr_line_id) REFERENCES purchase_request_line(id)
+- FOREIGN KEY (project_cost_item_id) REFERENCES ic_project_cost_item(id)
+- FOREIGN KEY (receive_document_id) REFERENCES ic_po_receive_document(id)
+- FOREIGN KEY (return_document_id) REFERENCES ic_po_return_document(id)
+- CHECK (((((ref_type)::text = 'PO'::text) AND (po_id IS NOT NULL) AND (po_line_id IS NOT NULL) AND (movement_id IS NULL) AND (movement_line_id IS NULL) AND (pr_id IS NULL) AND (pr_line_id IS NULL)) OR (((ref_type)::text = ANY ((ARRAY['MOVEMENT_ISSUE'::character varying, 'MOVEMENT_TRANSFER'::character varying])::text[])) AND (movement_id IS NOT NULL) AND (movement_line_id IS NOT NULL) AND (po_id IS NULL) AND (po_line_id IS NULL) AND (pr_id IS NULL) AND (pr_line_id IS NULL)) OR (((ref_type)::text = 'PR'::text) AND (pr_id IS NOT NULL) AND (pr_line_id IS NOT NULL) AND (po_id IS NULL) AND (po_line_id IS NULL) AND (movement_id IS NULL) AND (movement_line_id IS NULL))))
+
+### ic_project_movement (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| doc_no | character varying(30) | NO |  |
+| doc_type | character varying(10) | NO |  |
+| doc_date | date | NO | CURRENT_DATE |
+| project_code | character varying(20) | NO |  |
+| job_code | character varying(20) | NO |  |
+| requested_by | bigint | NO |  |
+| status | character varying(20) | NO | 'DRAFT'::character varying |
+| remarks | text | YES |  |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (doc_no)
+- FOREIGN KEY (project_code) REFERENCES project(project_code)
+- FOREIGN KEY (requested_by) REFERENCES users(id)
+- CHECK (((doc_type)::text = ANY ((ARRAY['ISSUE'::character varying, 'TRANSFER'::character varying])::text[])))
+
+### ic_project_movement_line (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| movement_id | bigint | NO |  |
+| line_no | integer | NO |  |
+| mat_code | character varying(20) | NO |  |
+| cost_subgroup_id | bigint | YES |  |
+| qty | numeric(18,4) | NO |  |
+| to_project_code | character varying(20) | NO |  |
+| to_cost_subgroup_id | bigint | YES |  |
+| remarks | text | YES |  |
+| created_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (cost_subgroup_id) REFERENCES cost_subgroup(id)
+- FOREIGN KEY (mat_code) REFERENCES material_code(mat_code)
+- FOREIGN KEY (movement_id) REFERENCES ic_project_movement(id)
+- FOREIGN KEY (to_cost_subgroup_id) REFERENCES cost_subgroup(id)
+- FOREIGN KEY (to_project_code) REFERENCES project(project_code)
+- CHECK ((qty > (0)::numeric))
+
+### ic_project_receipt_pool (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| project_code | character varying(20) | NO |  |
+| mat_code | character varying(20) | NO |  |
+| cost_subgroup_id | bigint | NO |  |
+| qty_received | numeric(18,4) | NO | 0 |
+| qty_issued | numeric(18,4) | NO | 0 |
+| item_name | character varying(255) | YES |  |
+| unit | character varying(20) | YES |  |
+| last_unit_cost | numeric(18,4) | YES |  |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+
+- PRIMARY KEY (id)
+- UNIQUE (project_code, mat_code, cost_subgroup_id)
+- FOREIGN KEY (cost_subgroup_id) REFERENCES cost_subgroup(id)
+- FOREIGN KEY (mat_code) REFERENCES material_code(mat_code)
+- FOREIGN KEY (project_code) REFERENCES project(project_code)
+- CHECK ((qty_issued <= qty_received))
+
+### ic_project_receipt_pool_transaction (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| receipt_pool_id | bigint | NO |  |
+| txn_type | character varying(20) | NO |  |
+| qty | numeric(18,4) | NO |  |
+| ref_type | character varying(20) | NO |  |
+| po_id | bigint | YES |  |
+| po_line_id | bigint | YES |  |
+| receive_document_id | bigint | YES |  |
+| movement_id | bigint | YES |  |
+| movement_line_id | bigint | YES |  |
+| created_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| pc_id | bigint | YES |  |
+| pc_line_id | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (movement_id) REFERENCES ic_project_movement(id)
+- FOREIGN KEY (movement_line_id) REFERENCES ic_project_movement_line(id)
+- FOREIGN KEY (pc_id) REFERENCES petty_cash_requisition(id)
+- FOREIGN KEY (pc_line_id) REFERENCES petty_cash_requisition_line(id)
+- FOREIGN KEY (po_id) REFERENCES purchase_order(id)
+- FOREIGN KEY (po_line_id) REFERENCES purchase_order_line(id)
+- FOREIGN KEY (receipt_pool_id) REFERENCES ic_project_receipt_pool(id)
+- FOREIGN KEY (receive_document_id) REFERENCES ic_po_receive_document(id)
+- CHECK (((txn_type)::text = ANY (ARRAY[('RETURN'::character varying)::text, ('RECEIVE'::character varying)::text, ('ISSUE_OUT'::character varying)::text])))
+
+### inventory (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| mat_code | character varying(20) | NO |  |
+| warehouse_code | character varying(20) | NO |  |
+| zone_id | integer | YES |  |
+| qty_on_hand | numeric(18,4) | NO | 0 |
+| qty_reserved | numeric(18,4) | NO | 0 |
+| qty_on_order | numeric(18,4) | NO | 0 |
+| reorder_point | numeric(18,4) | YES |  |
+| reorder_qty | numeric(18,4) | YES |  |
+| min_stock | numeric(18,4) | YES |  |
+| max_stock | numeric(18,4) | YES |  |
+| last_counted_at | timestamp without time zone | YES |  |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (mat_code, warehouse_code)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (mat_code) REFERENCES material_code(mat_code) DEFERRABLE
+- FOREIGN KEY (updated_by) REFERENCES users(id)
+- FOREIGN KEY (warehouse_code) REFERENCES warehouse(warehouse_code)
+- FOREIGN KEY (zone_id) REFERENCES storage_zone(id)
+
+### inventory_transaction (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| txn_no | character varying(30) | NO |  |
+| txn_type | character varying(30) | NO |  |
+| mat_code | character varying(20) | NO |  |
+| from_warehouse | character varying(20) | YES |  |
+| to_warehouse | character varying(20) | YES |  |
+| from_zone_id | integer | YES |  |
+| to_zone_id | integer | YES |  |
+| qty | numeric(18,4) | NO |  |
+| ref_doc_type | character varying(30) | YES |  |
+| ref_doc_no | character varying(30) | YES |  |
+| location_code | character varying(20) | YES |  |
+| reason | text | YES |  |
+| txn_date | date | NO | CURRENT_DATE |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | NO |  |
+| updated_by | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (txn_no)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (from_warehouse) REFERENCES warehouse(warehouse_code)
+- FOREIGN KEY (from_zone_id) REFERENCES storage_zone(id)
+- FOREIGN KEY (location_code) REFERENCES location(location_code)
+- FOREIGN KEY (mat_code) REFERENCES material_code(mat_code) DEFERRABLE
+- FOREIGN KEY (to_warehouse) REFERENCES warehouse(warehouse_code)
+- FOREIGN KEY (to_zone_id) REFERENCES storage_zone(id)
+- FOREIGN KEY (updated_by) REFERENCES users(id)
+- CHECK ((qty > (0)::numeric))
+- CHECK (((txn_type)::text = ANY (ARRAY['ISSUE'::text, 'RETURN'::text, 'TRANSFER_OUT'::text, 'TRANSFER_IN'::text, 'ADJUST_PLUS'::text, 'ADJUST_MINUS'::text, 'GRN_IN'::text, 'BORROW_OUT'::text, 'BORROW_RETURN'::text])))
+
+### location (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | integer | NO | nextval('location_id_seq'::regclass) |
+| location_code | character varying(20) | NO |  |
+| location_name | character varying(200) | NO |  |
+| location_type | character varying(50) | NO |  |
+| parent_id | integer | YES |  |
+| is_active | boolean | NO | true |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+| warehouse_code | character varying(20) | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (location_code)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (parent_id) REFERENCES location(id)
+- FOREIGN KEY (updated_by) REFERENCES users(id)
+- FOREIGN KEY (warehouse_code) REFERENCES warehouse(warehouse_code)
+- CHECK (((location_type)::text = ANY (ARRAY['department'::text, 'project'::text, 'site'::text])))
+
+### mat_group (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | integer | NO | nextval('mat_group_id_seq'::regclass) |
+| group_code | character varying(10) | NO |  |
+| group_name | character varying(100) | NO |  |
+| is_active | boolean | NO | true |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (group_code)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (updated_by) REFERENCES users(id)
+
+### mat_name (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | integer | NO | nextval('mat_name_id_seq'::regclass) |
+| mat_name_code | character varying(10) | NO |  |
+| subgroup_id | integer | NO |  |
+| mat_name | character varying(200) | NO |  |
+| is_active | boolean | NO | true |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (mat_name_code, subgroup_id)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (subgroup_id) REFERENCES subgroup(id)
+- FOREIGN KEY (updated_by) REFERENCES users(id)
+
+### material_code (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | integer | NO | nextval('material_code_id_seq'::regclass) |
+| mat_code | character varying(20) | NO |  |
+| group_id | integer | NO |  |
+| subgroup_id | integer | NO |  |
+| mat_name_id | integer | NO |  |
+| spec_id | integer | NO |  |
+| brand_id | integer | NO |  |
+| unit_id | integer | NO |  |
+| is_active | boolean | NO | true |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+| cost_subgroup_id | integer | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (mat_code)
+- FOREIGN KEY (brand_id) REFERENCES brand(id)
+- FOREIGN KEY (cost_subgroup_id) REFERENCES cost_subgroup(id)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (group_id) REFERENCES mat_group(id)
+- FOREIGN KEY (mat_name_id) REFERENCES mat_name(id)
+- FOREIGN KEY (spec_id) REFERENCES spec_size(id)
+- FOREIGN KEY (subgroup_id) REFERENCES subgroup(id)
+- FOREIGN KEY (unit_id) REFERENCES unit(id)
+- FOREIGN KEY (updated_by) REFERENCES users(id)
+
+### material_delivery_tracking (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO | nextval('material_delivery_tracking_id_seq'::regclass) |
+| topic | character varying(40) | NO | 'MATERIAL_DELIVERY_TRACKING'::character varying |
+| project_code | character varying(50) | NO |  |
+| job_code | character varying(20) | YES |  |
+| po_id | bigint | NO |  |
+| po_line_id | bigint | NO |  |
+| onsite_date | date | YES |  |
+| delivery_status | character varying(20) | NO | 'IN_TRANSIT'::character varying |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+| reminded_for | date | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (topic, po_line_id)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (po_id) REFERENCES purchase_order(id)
+- FOREIGN KEY (po_line_id) REFERENCES purchase_order_line(id)
+- FOREIGN KEY (updated_by) REFERENCES users(id)
+- CHECK (((delivery_status)::text = ANY ((ARRAY['IN_TRANSIT'::character varying, 'DELIVERED'::character varying])::text[])))
+- CHECK (((topic)::text = ANY ((ARRAY['MATERIAL_DELIVERY_TRACKING'::character varying, 'TEST_COMMISSIONING'::character varying])::text[])))
+
+### memo (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| memo_no | character varying(30) | NO |  |
+| title | character varying(255) | YES |  |
+| project_code | character varying(20) | YES |  |
+| requested_by | bigint | NO |  |
+| department | character varying(100) | YES |  |
+| note | text | YES |  |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+| status | character varying(30) | NO | 'DRAFT'::character varying |
+| approver_id | bigint | YES |  |
+| delivery_location | text | YES |  |
+| site_delivery_date | date | YES |  |
+| responsible_factory | character varying(255) | YES |  |
+| job_code | character varying(20) | YES |  |
+| is_flagged | boolean | NO | false |
+| edited_by | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (memo_no)
+- FOREIGN KEY (approver_id) REFERENCES users(id)
+- FOREIGN KEY (edited_by) REFERENCES users(id)
+- CHECK (((status)::text = ANY (ARRAY['DRAFT'::text, 'PENDING_APPROVAL'::text, 'APPROVED'::text, 'REJECTED'::text, 'CANCELLED'::text])))
+
+### memo_attachment (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| memo_id | bigint | NO |  |
+| file_path | text | NO |  |
+| file_name | character varying(255) | NO |  |
+| file_size | bigint | NO |  |
+| file_type | character varying(20) | YES |  |
+| uploaded_by | bigint | YES |  |
+| uploaded_at | timestamp without time zone | NO | now() |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (memo_id) REFERENCES memo(id) ON DELETE CASCADE
+- FOREIGN KEY (uploaded_by) REFERENCES users(id)
+
+### memo_line (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| memo_id | bigint | NO |  |
+| line_no | integer | NO |  |
+| description | text | NO |  |
+| unit | character varying(50) | NO |  |
+| quantity | numeric(18,4) | NO |  |
+| remark | text | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (memo_id, line_no)
+- FOREIGN KEY (memo_id) REFERENCES memo(id) ON DELETE CASCADE
+- CHECK ((quantity >= (0)::numeric))
+
+### memo_line_reduction (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| memo_id | bigint | NO |  |
+| memo_line_id | bigint | NO |  |
+| qty_before | numeric(18,4) | NO |  |
+| qty_decrement | numeric(18,4) | NO |  |
+| qty_after | numeric(18,4) | NO |  |
+| reason | text | NO |  |
+| reduced_by | bigint | NO |  |
+| reduced_at | timestamp without time zone | NO | now() |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (memo_id) REFERENCES memo(id) ON DELETE CASCADE
+- FOREIGN KEY (memo_line_id) REFERENCES memo_line(id) ON DELETE CASCADE
+- FOREIGN KEY (reduced_by) REFERENCES users(id)
+- CHECK ((qty_after >= (0)::numeric))
+- CHECK ((qty_decrement > (0)::numeric))
+- CHECK ((length(btrim(reason)) > 0))
+
+### memo_number_counter (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| year_month | character varying(6) | NO |  |
+| last_seq | integer | NO | 0 |
+
+- PRIMARY KEY (year_month)
+
+### memo_pd (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| memo_pd_no | character varying(20) | NO |  |
+| project_code | character varying(20) | NO |  |
+| job_code | character varying(20) | YES |  |
+| delivery_place | character varying(255) | YES |  |
+| received_drawing_date | date | YES |  |
+| need_date | date | YES |  |
+| site_delivery_date | date | YES |  |
+| requested_by | bigint | NO |  |
+| approver_id | bigint | YES |  |
+| remark | character varying(500) | YES |  |
+| status | character varying(20) | NO | 'DRAFT'::character varying |
+| submitted_at | timestamp without time zone | YES |  |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| updated_by | bigint | YES |  |
+| approved_by | bigint | YES |  |
+| approved_at | timestamp without time zone | YES |  |
+| reject_reason | character varying(500) | YES |  |
+| ic_notified_at | timestamp without time zone | YES |  |
+| ic_recorded_at | timestamp without time zone | YES |  |
+| job_ref | character varying(100) | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (memo_pd_no)
+- FOREIGN KEY (approved_by) REFERENCES users(id)
+- FOREIGN KEY (approver_id) REFERENCES users(id)
+- FOREIGN KEY (project_code) REFERENCES project(project_code)
+- FOREIGN KEY (requested_by) REFERENCES users(id)
+- FOREIGN KEY (updated_by) REFERENCES users(id)
+- CHECK (((status)::text = ANY ((ARRAY['DRAFT'::character varying, 'PENDING_APPROVAL'::character varying, 'APPROVED'::character varying, 'REJECTED'::character varying, 'CANCELLED'::character varying])::text[])))
+
+### memo_pd_attachment (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| memo_pd_id | bigint | NO |  |
+| file_name | character varying(255) | NO |  |
+| file_path | text | NO |  |
+| file_size | bigint | YES |  |
+| file_type | character varying(100) | YES |  |
+| uploaded_by | bigint | YES |  |
+| uploaded_at | timestamp without time zone | NO | now() |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (memo_pd_id) REFERENCES memo_pd(id) ON DELETE CASCADE
+- FOREIGN KEY (uploaded_by) REFERENCES users(id)
+
+### memo_pd_item (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| memo_pd_id | bigint | NO |  |
+| line_no | integer | NO |  |
+| item_type | character varying(20) | NO | 'METAL'::character varying |
+| mat_code | character varying(50) | NO |  |
+| mat_name | character varying(500) | NO |  |
+| qty | numeric(18,4) | NO | 1 |
+| unit | character varying(50) | NO |  |
+| net_bom | numeric(18,4) | YES |  |
+| net_bom_unit | character varying(10) | YES |  |
+| scrap_qty_plan | numeric(18,4) | YES |  |
+| scrap_pct | numeric(10,4) | YES |  |
+| dept_code | character varying(50) | YES |  |
+| used_qty | numeric(18,4) | YES |  |
+| scrap_qty | numeric(18,4) | YES |  |
+| scrap_note | character varying(500) | YES |  |
+| full_weight | numeric(18,4) | YES |  |
+| full_weight_unit | character varying(10) | YES |  |
+| scrap_qty_plan_unit | character varying(10) | YES |  |
+| used_qty_unit | character varying(10) | YES |  |
+| scrap_qty_unit | character varying(10) | YES |  |
+| scrap_actual_unit | character varying(10) | YES |  |
+| scrap_sheet_printed_at | timestamp without time zone | YES |  |
+| scrap_sheet_printed_by | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (memo_pd_id, line_no)
+- FOREIGN KEY (memo_pd_id) REFERENCES memo_pd(id) ON DELETE CASCADE
+- FOREIGN KEY (scrap_sheet_printed_by) REFERENCES users(id)
+- CHECK (((full_weight_unit IS NULL) OR ((full_weight_unit)::text = ANY ((ARRAY['kg'::character varying, 'm'::character varying])::text[]))))
+- CHECK (((item_type)::text = ANY ((ARRAY['METAL'::character varying, 'SUPPORT_FITTING'::character varying])::text[])))
+- CHECK (((net_bom_unit IS NULL) OR ((net_bom_unit)::text = ANY ((ARRAY['kg'::character varying, 'm'::character varying])::text[]))))
+- CHECK ((qty >= (0)::numeric))
+- CHECK (((scrap_actual_unit IS NULL) OR ((scrap_actual_unit)::text = ANY ((ARRAY['kg'::character varying, 'm'::character varying])::text[]))))
+- CHECK (((scrap_qty_plan_unit IS NULL) OR ((scrap_qty_plan_unit)::text = ANY ((ARRAY['kg'::character varying, 'm'::character varying])::text[]))))
+- CHECK (((scrap_qty_unit IS NULL) OR ((scrap_qty_unit)::text = ANY ((ARRAY['kg'::character varying, 'm'::character varying])::text[]))))
+- CHECK ((((item_type)::text = 'METAL'::text) OR ((net_bom IS NULL) AND (net_bom_unit IS NULL) AND (scrap_qty_plan IS NULL) AND (scrap_pct IS NULL) AND (dept_code IS NULL) AND (used_qty IS NULL) AND (scrap_qty IS NULL) AND (scrap_note IS NULL))))
+- CHECK (((used_qty_unit IS NULL) OR ((used_qty_unit)::text = ANY ((ARRAY['kg'::character varying, 'm'::character varying])::text[]))))
+- CHECK (((dept_code IS NULL) OR ((dept_code)::text = ANY ((ARRAY['CUT_BEND_PUNCH'::character varying, 'TURN_SAW_DRILL'::character varying, 'ASSEMBLE_WELD_GRIND'::character varying, 'PAINT'::character varying, 'ASSEMBLE_TEST'::character varying])::text[]))))
+
+### memo_pd_number_counter (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| year_month | character varying(6) | NO |  |
+| last_seq | integer | NO | 0 |
+
+- PRIMARY KEY (year_month)
+
+### memo_status_log (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| memo_id | bigint | NO |  |
+| from_status | character varying(30) | YES |  |
+| to_status | character varying(30) | NO |  |
+| changed_by | bigint | NO |  |
+| changed_at | timestamp without time zone | NO | now() |
+| remarks | text | YES |  |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (memo_id) REFERENCES memo(id) ON DELETE CASCADE
+- FOREIGN KEY (changed_by) REFERENCES users(id)
+
+### menus (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| parent_id | bigint | YES |  |
+| menu_code | character varying(100) | NO |  |
+| menu_name | character varying(255) | NO |  |
+| menu_path | character varying(255) | YES |  |
+| icon_name | character varying(100) | YES |  |
+| sort_order | integer | YES | 0 |
+| is_active | boolean | YES | true |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (menu_code)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (parent_id) REFERENCES menus(id) ON DELETE CASCADE
+- FOREIGN KEY (updated_by) REFERENCES users(id)
+
+### modules (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| module_code | character varying(100) | NO |  |
+| module_name | character varying(255) | NO |  |
+| sort_order | integer | YES | 0 |
+| is_active | boolean | YES | true |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (module_code)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (updated_by) REFERENCES users(id)
+
+### notification (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO | nextval('notification_id_seq'::regclass) |
+| user_id | bigint | NO |  |
+| type | character varying(30) | NO |  |
+| title | character varying(200) | NO |  |
+| message | text | YES |  |
+| doc_type | character varying(30) | YES |  |
+| doc_id | bigint | YES |  |
+| doc_no | character varying(50) | YES |  |
+| link | character varying(300) | YES |  |
+| is_read | boolean | NO | false |
+| created_at | timestamp without time zone | NO | now() |
+| read_at | timestamp without time zone | YES |  |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+
+### payment_installment (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| doc_type | character varying(10) | NO |  |
+| doc_id | bigint | NO |  |
+| installment_no | integer | NO |  |
+| percent | numeric(7,4) | YES |  |
+| amount | numeric(18,2) | NO | 0 |
+| description | text | YES |  |
+| is_paid | boolean | NO | false |
+| paid_at | timestamp without time zone | YES |  |
+| paid_by | bigint | YES |  |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+| payment_log_id | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (doc_type, doc_id, installment_no)
+- FOREIGN KEY (paid_by) REFERENCES users(id)
+- FOREIGN KEY (payment_log_id) REFERENCES payment_log(id)
+- CHECK ((amount >= (0)::numeric))
+- CHECK (((doc_type)::text = ANY ((ARRAY['PO'::character varying, 'WO'::character varying, 'PC'::character varying])::text[])))
+- CHECK (((percent IS NULL) OR ((percent >= (0)::numeric) AND (percent <= (100)::numeric))))
+
+### payment_log (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| doc_type | character varying(30) | NO |  |
+| doc_id | bigint | NO |  |
+| doc_no | character varying(30) | NO |  |
+| amount_paid | numeric(18,2) | NO |  |
+| paid_date | date | NO | CURRENT_DATE |
+| paid_by | bigint | NO |  |
+| remark | text | YES |  |
+| reverses_id | bigint | YES |  |
+| created_at | timestamp without time zone | NO | now() |
+| created_by | bigint | NO |  |
+| cover_payment_id | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (cover_payment_id) REFERENCES petty_cash_cover_payment(id)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (paid_by) REFERENCES users(id)
+- FOREIGN KEY (reverses_id) REFERENCES payment_log(id)
+- CHECK ((amount_paid <> (0)::numeric))
+- CHECK ((((reverses_id IS NULL) AND (amount_paid > (0)::numeric)) OR ((reverses_id IS NOT NULL) AND (amount_paid < (0)::numeric))))
+- CHECK (((doc_type)::text = ANY ((ARRAY['PO'::character varying, 'WO'::character varying, 'PC'::character varying])::text[])))
+
+### pc_number_counter (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| year_month | character varying(6) | NO |  |
+| last_seq | integer | NO | 0 |
+
+- PRIMARY KEY (year_month)
+
+### permission_audit_logs (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| user_id | bigint | YES |  |
+| action | character varying(100) | YES |  |
+| target_type | character varying(100) | YES |  |
+| target_id | bigint | YES |  |
+| old_value | jsonb | YES |  |
+| new_value | jsonb | YES |  |
+| created_at | timestamp without time zone | NO | now() |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (user_id) REFERENCES users(id)
+
+### permissions (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| permission_key | character varying(200) | NO |  |
+| permission_name | character varying(255) | YES |  |
+| module_id | bigint | NO |  |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (permission_key)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (module_id) REFERENCES modules(id) ON DELETE CASCADE
+- FOREIGN KEY (updated_by) REFERENCES users(id)
+
+### petty_cash_attachment (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| pc_id | bigint | NO |  |
+| file_name | character varying(255) | NO |  |
+| file_path | text | NO |  |
+| file_size | bigint | YES |  |
+| file_type | character varying(100) | YES |  |
+| uploaded_at | timestamp without time zone | NO | now() |
+| uploaded_by | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (pc_id) REFERENCES petty_cash_requisition(id) ON DELETE CASCADE
+- FOREIGN KEY (uploaded_by) REFERENCES users(id)
+
+### petty_cash_cover (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO | nextval('petty_cash_cover_id_seq'::regclass) |
+| printed_at | timestamp with time zone | NO | now() |
+| printed_by | bigint | YES |  |
+| data | jsonb | NO |  |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (printed_by) REFERENCES users(id)
+
+### petty_cash_cover_doc (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| cover_id | bigint | NO |  |
+| pc_id | bigint | NO |  |
+
+- PRIMARY KEY (cover_id, pc_id)
+- UNIQUE (pc_id)
+- FOREIGN KEY (cover_id) REFERENCES petty_cash_cover(id) ON DELETE CASCADE
+- FOREIGN KEY (pc_id) REFERENCES petty_cash_requisition(id) ON DELETE CASCADE
+
+### petty_cash_cover_payment (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO | nextval('petty_cash_cover_payment_id_seq'::regclass) |
+| cover_id | bigint | NO |  |
+| paid_date | date | NO |  |
+| paid_by | bigint | NO |  |
+| amount | numeric(14,2) | NO |  |
+| remark | text | YES |  |
+| created_at | timestamp with time zone | NO | now() |
+| created_by | bigint | NO |  |
+| ap_voucher_no | character varying(100) | YES |  |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (cover_id) REFERENCES petty_cash_cover(id)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (paid_by) REFERENCES users(id)
+- CHECK ((amount > (0)::numeric))
+
+### petty_cash_requisition (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| pc_no | character varying(30) | NO |  |
+| pc_date | date | NO | CURRENT_DATE |
+| requested_by | bigint | NO |  |
+| purpose | text | YES |  |
+| currency | character varying(10) | NO | 'THB'::character varying |
+| total_amount | numeric(18,4) | NO | 0 |
+| use_discount | boolean | NO | false |
+| discount_type | character varying(10) | NO | 'pct'::character varying |
+| discount_amount | numeric(18,4) | NO | 0 |
+| use_vat | boolean | NO | false |
+| vat_amount | numeric(18,4) | NO | 0 |
+| use_wht | boolean | NO | false |
+| wht_amount | numeric(18,4) | NO | 0 |
+| net_amount | numeric(18,4) | NO | 0 |
+| status | character varying(20) | NO | 'DRAFT'::character varying |
+| approver_id | bigint | YES |  |
+| remarks | text | YES |  |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | NO |  |
+| updated_by | bigint | YES |  |
+| doc_type | character varying(30) | NO | 'PETTY_CASH'::character varying |
+| branch_code | character varying(20) | YES |  |
+| payee_emp_code | character varying(30) | YES |  |
+| payee_name | character varying(200) | YES |  |
+| project_code | character varying(20) | YES |  |
+| project_name | character varying(200) | YES |  |
+| order_type | character varying(30) | YES |  |
+| dept_code | character varying(20) | YES |  |
+| dept_name | character varying(200) | YES |  |
+| ref_doc_no | character varying(50) | YES |  |
+| approver_remarks | text | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (pc_no)
+- FOREIGN KEY (approver_id) REFERENCES users(id)
+- FOREIGN KEY (project_code) REFERENCES project(project_code)
+- FOREIGN KEY (requested_by) REFERENCES users(id)
+- CHECK (((discount_type)::text = ANY ((ARRAY['pct'::character varying, 'amt'::character varying])::text[])))
+- CHECK (((status)::text = ANY ((ARRAY['DRAFT'::character varying, 'PENDING_APPROVAL'::character varying, 'APPROVED'::character varying, 'REJECTED'::character varying, 'CANCELLED'::character varying])::text[])))
+- CHECK (((order_type IS NULL) OR ((order_type)::text = ANY ((ARRAY['stock'::character varying, 'cost'::character varying, 'asset_machine'::character varying, 'asset_office_equipment'::character varying, 'asset_tools'::character varying])::text[]))))
+
+### petty_cash_requisition_line (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| pc_id | bigint | NO |  |
+| line_no | integer | NO |  |
+| mat_code | character varying(20) | YES |  |
+| cost_subgroup_id | bigint | YES |  |
+| description | text | YES |  |
+| qty | numeric(18,4) | NO |  |
+| unit_price | numeric(18,4) | NO |  |
+| amount | numeric(18,4) | YES |  |
+| discount | numeric(18,4) | NO | 0 |
+| disc_type | character varying(10) | NO | 'pct'::character varying |
+| line_discount | numeric(18,4) | NO | 0 |
+| line_vat | numeric(18,4) | NO | 0 |
+| line_wht | numeric(18,4) | NO | 0 |
+| line_net | numeric(18,4) | NO | 0 |
+| wht_rate | numeric(5,2) | YES |  |
+| remarks | text | YES |  |
+| project_code | character varying(20) | YES |  |
+| supplier_id | integer | YES |  |
+| supplier_name | character varying(200) | YES |  |
+| supplier_address | text | YES |  |
+| supplier_tax_id | character varying(50) | YES |  |
+| has_tax_invoice | boolean | NO | false |
+| tax_invoice_no | character varying(50) | YES |  |
+| tax_invoice_date | date | YES |  |
+| has_wht | boolean | NO | false |
+| wht_base_amount | numeric(18,4) | YES |  |
+| tax_form_code | character varying(20) | YES |  |
+| wht_income_type_id | integer | YES |  |
+| wht_pay_date | date | YES |  |
+| invoice_no | character varying(50) | YES |  |
+| invoice_date | date | YES |  |
+| unit | character varying(50) | YES |  |
+| stock_mode | character varying(10) | NO | 'ISSUE'::character varying |
+| from_po | boolean | NO | false |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (project_code) REFERENCES project(project_code)
+- FOREIGN KEY (supplier_id) REFERENCES supplier(id)
+- FOREIGN KEY (wht_income_type_id) REFERENCES wht_income_type(id)
+- FOREIGN KEY (cost_subgroup_id) REFERENCES cost_subgroup(id)
+- FOREIGN KEY (mat_code) REFERENCES material_code(mat_code)
+- FOREIGN KEY (pc_id) REFERENCES petty_cash_requisition(id) ON DELETE CASCADE
+- CHECK (((disc_type)::text = ANY ((ARRAY['pct'::character varying, 'amt'::character varying])::text[])))
+- CHECK (((mat_code IS NOT NULL) OR (length(btrim(COALESCE(description, ''::text))) > 0)))
+- CHECK (((tax_form_code IS NULL) OR ((tax_form_code)::text = ANY ((ARRAY['PND3'::character varying, 'PND53'::character varying])::text[]))))
+- CHECK (((NOT has_wht) OR ((wht_income_type_id IS NOT NULL) AND (wht_rate IS NOT NULL))))
+- CHECK ((((stock_mode)::text <> 'STOCK_IN'::text) OR (mat_code IS NOT NULL)))
+- CHECK (((stock_mode)::text = ANY ((ARRAY['ISSUE'::character varying, 'STOCK_IN'::character varying])::text[])))
+
+### petty_cash_status_log (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| pc_id | bigint | NO |  |
+| from_status | character varying(30) | YES |  |
+| to_status | character varying(30) | NO |  |
+| changed_by | bigint | NO |  |
+| changed_at | timestamp without time zone | NO | now() |
+| remarks | text | YES |  |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (changed_by) REFERENCES users(id)
+- FOREIGN KEY (pc_id) REFERENCES petty_cash_requisition(id) ON DELETE CASCADE
+
+### po_attachment (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | integer | NO |  |
+| po_id | bigint | NO |  |
+| file_name | character varying | NO |  |
+| file_path | character varying | NO |  |
+| file_size | bigint | YES |  |
+| file_type | character varying | YES |  |
+| uploaded_at | timestamp without time zone | YES | now() |
+| uploaded_by | bigint | YES |  |
+| source_pr_attachment_id | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (po_id) REFERENCES purchase_order(id)
+- FOREIGN KEY (uploaded_by) REFERENCES users(id)
+
+### po_edit_log (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| po_id | bigint | NO |  |
+| edited_by | bigint | NO |  |
+| reason | text | NO |  |
+| edited_at | timestamp without time zone | NO | now() |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (po_id) REFERENCES purchase_order(id)
+- FOREIGN KEY (edited_by) REFERENCES users(id)
+
+### po_number_counter (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| year_month | character varying(6) | NO |  |
+| last_seq | integer | NO | 0 |
+
+- PRIMARY KEY (year_month)
+
+### po_status_log (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| po_id | bigint | NO |  |
+| from_status | character varying(30) | YES |  |
+| to_status | character varying(30) | NO |  |
+| changed_by | bigint | NO |  |
+| changed_at | timestamp without time zone | NO | now() |
+| remarks | text | YES |  |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (changed_by) REFERENCES users(id)
+- FOREIGN KEY (po_id) REFERENCES purchase_order(id)
+
+### por_number_counter (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| year_month | character varying(6) | NO |  |
+| last_seq | integer | NO | 0 |
+
+- PRIMARY KEY (year_month)
+
+### pr_attachment (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | integer | NO | nextval('pr_attachment_id_seq'::regclass) |
+| pr_id | bigint | NO |  |
+| file_name | character varying(255) | NO |  |
+| file_path | character varying(500) | NO |  |
+| file_size | bigint | YES |  |
+| file_type | character varying(100) | YES |  |
+| uploaded_at | timestamp without time zone | NO | now() |
+| uploaded_by | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (pr_id) REFERENCES purchase_request(id)
+
+### pr_line_reduction (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| pr_id | bigint | NO |  |
+| pr_line_id | bigint | NO |  |
+| mat_code | character varying(20) | NO |  |
+| qty_before | numeric(18,4) | NO |  |
+| qty_decrement | numeric(18,4) | NO |  |
+| qty_after | numeric(18,4) | NO |  |
+| reason | text | NO |  |
+| reduced_by | bigint | NO |  |
+| reduced_at | timestamp without time zone | NO | now() |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (pr_id) REFERENCES purchase_request(id)
+- FOREIGN KEY (pr_line_id) REFERENCES purchase_request_line(id)
+- FOREIGN KEY (reduced_by) REFERENCES users(id)
+- CHECK ((qty_after >= (0)::numeric))
+- CHECK ((qty_decrement > (0)::numeric))
+- CHECK ((length(btrim(reason)) > 0))
+
+### pr_number_counter (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| year_month | character varying(6) | NO |  |
+| last_seq | integer | NO | 0 |
+
+- PRIMARY KEY (year_month)
+
+### pr_status_log (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| pr_id | bigint | NO |  |
+| from_status | character varying(30) | YES |  |
+| to_status | character varying(30) | NO |  |
+| changed_by | bigint | NO |  |
+| changed_at | timestamp without time zone | NO | now() |
+| remarks | text | YES |  |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (changed_by) REFERENCES users(id)
+- FOREIGN KEY (pr_id) REFERENCES purchase_request(id)
+
+### project (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | integer | NO | nextval('project_id_seq'::regclass) |
+| project_code | character varying(20) | NO |  |
+| project_name | character varying(200) | NO |  |
+| location_code | character varying(500) | YES |  |
+| start_date | date | YES |  |
+| end_date | date | YES |  |
+| status | character varying(20) | NO | 'ACTIVE'::character varying |
+| is_active | boolean | NO | true |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+| owner_id | bigint | YES |  |
+| budget_amount | numeric(18,4) | NO | 0 |
+| consultant_name | character varying(255) | YES |  |
+| job_codes | text[] | YES |  |
+| owner_name | character varying(200) | YES |  |
+| credit | character varying(200) | YES |  |
+| dept_code | character varying(20) | YES |  |
+| responsible_person_name | character varying(200) | YES |  |
+| consultant_phone | character varying(50) | YES |  |
+| customer_id | bigint | YES |  |
+| warehouse_code | character varying(50) | YES |  |
+| linked_warehouse_code | character varying(20) | YES |  |
+| project_kind | character varying(10) | NO | 'NEW'::character varying |
+| contract_amount | numeric(18,4) | NO | 0 |
+| cost_amount | numeric(18,4) | NO | 0 |
+| vo_amount | numeric(18,4) | NO | 0 |
+| project_tier | smallint | YES | 
+CASE
+    WHEN (COALESCE(NULLIF(
+    CASE
+        WHEN ((pro |
+
+- PRIMARY KEY (id)
+- UNIQUE (project_code)
+- FOREIGN KEY (customer_id) REFERENCES customer(cus_id)
+- FOREIGN KEY (dept_code) REFERENCES departments(dept_code) ON UPDATE CASCADE
+- FOREIGN KEY (linked_warehouse_code) REFERENCES warehouse(warehouse_code)
+- FOREIGN KEY (owner_id) REFERENCES users(id)
+- CHECK (((project_kind)::text = ANY ((ARRAY['NEW'::character varying, 'VO'::character varying])::text[])))
+- CHECK (((status)::text = ANY ((ARRAY['ACTIVE'::character varying, 'INACTIVE'::character varying, 'CLOSED'::character varying])::text[])))
+
+### project_code_counter (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| code_year | integer | NO |  |
+| cus_id | integer | NO |  |
+| last_no | integer | NO | 0 |
+
+- PRIMARY KEY (code_year, cus_id)
+- FOREIGN KEY (cus_id) REFERENCES customer(cus_id)
+
+### project_code_year_counter (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| code_year | integer | NO |  |
+| last_no | integer | NO | 0 |
+
+- PRIMARY KEY (code_year)
+
+### project_cost_budget (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| project_id | integer | NO |  |
+| cost_subgroup_id | integer | NO |  |
+| budget_amount | numeric(18,2) | NO | 0 |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (project_id, cost_subgroup_id)
+- FOREIGN KEY (cost_subgroup_id) REFERENCES cost_subgroup(id)
+- FOREIGN KEY (project_id) REFERENCES project(id) ON DELETE CASCADE
+- CHECK ((budget_amount >= (0)::numeric))
+
+### project_job_share (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| project_id | bigint | NO |  |
+| job_code | character varying(10) | NO |  |
+| share_percent | numeric(5,2) | NO |  |
+| created_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+
+- PRIMARY KEY (project_id, job_code)
+- FOREIGN KEY (project_id) REFERENCES project(id) ON DELETE CASCADE
+- CHECK (((share_percent > (0)::numeric) AND (share_percent <= (100)::numeric)))
+
+### project_related_person (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| project_id | bigint | NO |  |
+| user_id | bigint | NO |  |
+| created_at | timestamp with time zone | NO | now() |
+| created_by | bigint | YES |  |
+
+- PRIMARY KEY (project_id, user_id)
+- FOREIGN KEY (project_id) REFERENCES project(id) ON DELETE CASCADE
+- FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+
+### project_responsible_person (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| project_id | bigint | NO |  |
+| user_id | bigint | NO |  |
+| created_at | timestamp with time zone | NO | now() |
+| created_by | bigint | YES |  |
+
+- PRIMARY KEY (project_id, user_id)
+- FOREIGN KEY (project_id) REFERENCES project(id) ON DELETE CASCADE
+- FOREIGN KEY (user_id) REFERENCES users(id)
+
+### project_stock (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| project_code | character varying(20) | NO |  |
+| mat_code | character varying(30) | NO |  |
+| unit | character varying(50) | YES |  |
+| qty_on_hand | numeric(18,4) | NO | 0 |
+| updated_at | timestamp without time zone | NO | now() |
+
+- PRIMARY KEY (id)
+- UNIQUE (project_code, mat_code)
+
+### purchase_order (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| po_no | character varying(30) | NO |  |
+| po_date | date | NO | CURRENT_DATE |
+| pr_id | bigint | YES |  |
+| rfq_id | bigint | YES |  |
+| currency | character varying(10) | NO | 'THB'::character varying |
+| total_amount | numeric(18,4) | NO | 0 |
+| vat_amount | numeric(18,4) | NO | 0 |
+| net_amount | numeric(18,4) | NO | 0 |
+| expected_date | date | YES |  |
+| status | character varying(30) | NO | 'DRAFT'::character varying |
+| payment_terms | character varying(100) | YES |  |
+| delivery_address | text | YES |  |
+| remarks | text | YES |  |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | NO |  |
+| updated_by | bigint | YES |  |
+| use_discount | boolean | NO | false |
+| discount_type | character varying(10) | NO | 'pct'::character varying |
+| use_vat | boolean | NO | false |
+| use_wht | boolean | NO | false |
+| discount_amount | numeric(18,4) | NO | 0 |
+| wht_amount | numeric(18,4) | NO | 0 |
+| location_code | character varying(20) | YES |  |
+| location_text | character varying(255) | YES |  |
+| warehouse_code | character varying(20) | YES |  |
+| project_code | character varying(20) | YES |  |
+| requested_by | bigint | YES |  |
+| approver_id | bigint | YES |  |
+| ref | character varying | YES |  |
+| status_receive | character varying(20) | NO | 'NOT_SENT'::character varying |
+| order_type | character varying(30) | NO | 'stock'::character varying |
+| job_code | character varying(10) | NO |  |
+| supplier_id | integer | YES |  |
+| receiver_name | character varying(100) | YES |  |
+| receiver_phone | character varying(20) | YES |  |
+| deleted_at | timestamp with time zone | YES |  |
+| deleted_by | bigint | YES |  |
+| deposit_paid | boolean | NO | false |
+| deposit_paid_at | timestamp without time zone | YES |  |
+| deposit_paid_by | bigint | YES |  |
+| last_edited_by | bigint | YES |  |
+| last_edited_at | timestamp without time zone | YES |  |
+| dept_code | character varying(20) | YES |  |
+| special_discount_type | text | NO | 'amt'::text |
+| special_discount_value | numeric(18,4) | NO | 0 |
+| special_discount_avg | boolean | NO | false |
+| special_discount_amount | numeric(18,2) | NO | 0 |
+| step_discount_amount | numeric(18,2) | NO | 0 |
+| vat_amount_manual | numeric(18,2) | YES |  |
+| is_flagged | boolean | NO | false |
+
+- PRIMARY KEY (id)
+- UNIQUE (po_no)
+- FOREIGN KEY (supplier_id) REFERENCES supplier(id)
+- FOREIGN KEY (approver_id) REFERENCES users(id)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (deposit_paid_by) REFERENCES users(id)
+- FOREIGN KEY (last_edited_by) REFERENCES users(id)
+- FOREIGN KEY (location_code) REFERENCES location(location_code)
+- FOREIGN KEY (pr_id) REFERENCES purchase_request(id)
+- FOREIGN KEY (project_code) REFERENCES project(project_code)
+- FOREIGN KEY (requested_by) REFERENCES users(id)
+- FOREIGN KEY (rfq_id) REFERENCES rfq(id)
+- FOREIGN KEY (updated_by) REFERENCES users(id)
+- FOREIGN KEY (warehouse_code) REFERENCES warehouse(warehouse_code) ON DELETE SET NULL
+- CHECK (((discount_type)::text = ANY ((ARRAY['pct'::character varying, 'amt'::character varying])::text[])))
+- CHECK (((status)::text = ANY (ARRAY['DRAFT'::text, 'PENDING_APPROVAL'::text, 'APPROVED'::text, 'REJECTED'::text, 'PENDING_REAPPROVAL'::text, 'SENT'::text, 'PARTIALLY_RECEIVED'::text, 'RECEIVED'::text, 'CANCELLED'::text])))
+- CHECK (((job_code)::text = ANY ((ARRAY['MS'::character varying, 'EE'::character varying, 'SN'::character varying, 'FF'::character varying, 'GS'::character varying, 'AC'::character varying, 'CS'::character varying, 'AR'::character varying, 'FS'::character varying, 'FP'::character varying, 'FB'::character varying, 'DE'::character varying, 'RE'::character varying, 'G'::character varying])::text[])))
+- CHECK (((order_type)::text = ANY (ARRAY['stock'::text, 'cost'::text, 'office_equipment'::text, 'asset_equipment'::text, 'asset_tool'::text, 'asset_office_equipment'::text, 'asset_machine'::text, 'asset_tools'::text])))
+- CHECK ((special_discount_type = ANY (ARRAY['pct'::text, 'amt'::text])))
+- CHECK (((status_receive)::text = ANY ((ARRAY['NOT_SENT'::character varying, 'SENT'::character varying, 'PARTIALLY_RECEIVED'::character varying, 'RECEIVED'::character varying])::text[])))
+- CHECK (((vat_amount_manual IS NULL) OR (vat_amount_manual >= (0)::numeric)))
+
+### purchase_order_line (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| po_id | bigint | NO |  |
+| line_no | integer | NO |  |
+| mat_code | character varying(20) | NO |  |
+| pr_line_id | bigint | YES |  |
+| qty_ordered | numeric(18,4) | NO |  |
+| qty_received | numeric(18,4) | NO | 0 |
+| unit_price | numeric(18,4) | NO |  |
+| amount | numeric(18,4) | YES | (qty_ordered * unit_price) |
+| remarks | text | YES |  |
+| status | character varying(20) | NO | 'OPEN'::character varying |
+| description | text | YES |  |
+| discount | numeric(18,4) | NO | 0 |
+| wht_rate | numeric(5,2) | YES |  |
+| line_discount | numeric(18,4) | NO | 0 |
+| line_vat | numeric(18,4) | NO | 0 |
+| line_wht | numeric(18,4) | NO | 0 |
+| line_net | numeric(18,4) | NO | 0 |
+| disc_type | character varying(3) | NO | 'pct'::character varying |
+| cost_subgroup_id | bigint | YES |  |
+| special_disc_alloc | numeric(18,2) | NO | 0 |
+| discount2 | numeric(9,4) | NO | 0 |
+| step_disc_amt | numeric(18,2) | NO | 0 |
+| discount3 | numeric(9,4) | NO | 0 |
+
+- PRIMARY KEY (id)
+- UNIQUE (po_id, line_no)
+- FOREIGN KEY (cost_subgroup_id) REFERENCES cost_subgroup(id)
+- FOREIGN KEY (mat_code) REFERENCES material_code(mat_code) DEFERRABLE
+- FOREIGN KEY (po_id) REFERENCES purchase_order(id) ON DELETE CASCADE
+- FOREIGN KEY (pr_line_id) REFERENCES purchase_request_line(id)
+- CHECK (((status)::text = ANY (ARRAY['OPEN'::text, 'PARTIAL'::text, 'RECEIVED'::text, 'CANCELLED'::text])))
+- CHECK (((wht_rate IS NULL) OR (wht_rate = ANY (ARRAY[(1)::numeric, (3)::numeric, (5)::numeric]))))
+- CHECK ((qty_ordered > (0)::numeric))
+- CHECK ((unit_price >= (0)::numeric))
+
+### purchase_request (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| pr_no | character varying(30) | NO |  |
+| pr_date | date | NO | CURRENT_DATE |
+| requested_by | bigint | NO |  |
+| warehouse_code | character varying(20) | YES |  |
+| required_date | date | YES |  |
+| status | character varying(30) | NO | 'DRAFT'::character varying |
+| priority | character varying(20) | YES | 'NORMAL'::character varying |
+| remarks | text | YES |  |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+| project_code | character varying(20) | YES |  |
+| memo_id | bigint | YES |  |
+| location_text | character varying(255) | YES |  |
+| order_type | character varying(30) | NO | 'stock'::character varying |
+| pr_type | character varying(10) | NO | 'PO_WO'::character varying |
+| job_code | character varying(10) | NO |  |
+| dept_code | character varying(50) | YES |  |
+| deleted_at | timestamp with time zone | YES |  |
+| deleted_by | bigint | YES |  |
+| approver_id | bigint | YES |  |
+| memo_pd_id | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (pr_no)
+- FOREIGN KEY (memo_id) REFERENCES memo(id) ON DELETE SET NULL
+- FOREIGN KEY (approver_id) REFERENCES users(id)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (memo_pd_id) REFERENCES memo_pd(id)
+- FOREIGN KEY (requested_by) REFERENCES users(id)
+- FOREIGN KEY (updated_by) REFERENCES users(id)
+- FOREIGN KEY (warehouse_code) REFERENCES warehouse(warehouse_code) ON DELETE SET NULL
+- FOREIGN KEY (warehouse_code) REFERENCES warehouse(warehouse_code)
+- CHECK (((priority)::text = ANY (ARRAY['LOW'::text, 'NORMAL'::text, 'HIGH'::text, 'URGENT'::text])))
+- CHECK (((status)::text = ANY (ARRAY['DRAFT'::text, 'PENDING_APPROVAL'::text, 'REJECTED'::text, 'COMPLETED'::text, 'STOCK_CHECK'::text, 'PARTIALLY_FILLED'::text, 'FULFILLED'::text, 'CANCELLED'::text])))
+- CHECK (((job_code)::text = ANY ((ARRAY['MS'::character varying, 'EE'::character varying, 'SN'::character varying, 'FF'::character varying, 'GS'::character varying, 'AC'::character varying, 'CS'::character varying, 'AR'::character varying, 'FS'::character varying, 'FP'::character varying, 'FB'::character varying, 'DE'::character varying, 'RE'::character varying, 'G'::character varying])::text[])))
+- CHECK (((order_type)::text = ANY (ARRAY['stock'::text, 'cost'::text, 'office_equipment'::text, 'asset_equipment'::text, 'asset_tool'::text, 'asset_office_equipment'::text, 'asset_machine'::text, 'asset_tools'::text])))
+- CHECK (((pr_type)::text = ANY ((ARRAY['PO_WO'::character varying, 'PO_ONLY'::character varying, 'WO_ONLY'::character varying])::text[])))
+
+### purchase_request_line (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| pr_id | bigint | NO |  |
+| line_no | integer | NO |  |
+| mat_code | character varying(20) | NO |  |
+| qty_requested | numeric(18,4) | NO |  |
+| qty_reserved | numeric(18,4) | NO | 0 |
+| qty_to_order | numeric(18,4) | NO | 0 |
+| remarks | text | YES |  |
+| status | character varying(30) | NO | 'OPEN'::character varying |
+| qty_ordered | numeric(18,4) | NO | 0 |
+| cost_subgroup_id | bigint | YES |  |
+| deduct_stock | boolean | NO | true |
+| memo_line_id | bigint | YES |  |
+| memo_pd_item_id | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (pr_id, line_no)
+- FOREIGN KEY (cost_subgroup_id) REFERENCES cost_subgroup(id)
+- FOREIGN KEY (mat_code) REFERENCES material_code(mat_code) DEFERRABLE
+- FOREIGN KEY (memo_line_id) REFERENCES memo_line(id)
+- FOREIGN KEY (memo_pd_item_id) REFERENCES memo_pd_item(id) ON DELETE SET NULL
+- FOREIGN KEY (pr_id) REFERENCES purchase_request(id) ON DELETE CASCADE
+- CHECK (((status)::text = ANY (ARRAY['OPEN'::text, 'RESERVED'::text, 'ORDERED'::text, 'FULFILLED'::text, 'CANCELLED'::text])))
+- CHECK ((qty_requested >= (0)::numeric))
+
+### push_subscription (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO | nextval('push_subscription_id_seq'::regclass) |
+| user_id | bigint | NO |  |
+| endpoint | text | NO |  |
+| p256dh | text | NO |  |
+| auth | text | NO |  |
+| user_agent | character varying(300) | YES |  |
+| created_at | timestamp without time zone | NO | now() |
+
+- PRIMARY KEY (id)
+- UNIQUE (endpoint)
+- FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+
+### repair_request (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| request_no | character varying(20) | NO |  |
+| request_date | date | NO | CURRENT_DATE |
+| project_code | character varying(20) | NO |  |
+| dept_code | character varying(50) | YES |  |
+| branch_code | character varying(20) | YES |  |
+| repairer | character varying(100) | NO | 'GNE'::character varying |
+| equipment_category_id | smallint | YES |  |
+| need_date | date | YES |  |
+| priority | character varying(20) | NO | 'NORMAL'::character varying |
+| status | character varying(20) | NO | 'DRAFT'::character varying |
+| requested_by | bigint | NO |  |
+| submitted_at | timestamp without time zone | YES |  |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| updated_by | bigint | YES |  |
+| requires_approval | boolean | NO | false |
+| approver_id | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (request_no)
+- FOREIGN KEY (approver_id) REFERENCES users(id)
+- FOREIGN KEY (branch_code) REFERENCES warehouse(warehouse_code)
+- FOREIGN KEY (dept_code) REFERENCES departments(dept_code)
+- FOREIGN KEY (equipment_category_id) REFERENCES asset_category(id)
+- FOREIGN KEY (project_code) REFERENCES project(project_code)
+- FOREIGN KEY (requested_by) REFERENCES users(id)
+- FOREIGN KEY (updated_by) REFERENCES users(id)
+- CHECK (((priority)::text = ANY ((ARRAY['VERY_URGENT'::character varying, 'URGENT'::character varying, 'NORMAL'::character varying])::text[])))
+- CHECK (((status)::text = ANY ((ARRAY['DRAFT'::character varying, 'SUBMITTED'::character varying, 'PENDING_APPROVAL'::character varying, 'APPROVED'::character varying, 'REJECTED'::character varying, 'CANCELLED'::character varying])::text[])))
+
+### repair_request_attachment (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| request_id | bigint | NO |  |
+| file_name | character varying(255) | NO |  |
+| file_path | text | NO |  |
+| file_size | bigint | YES |  |
+| file_type | character varying(100) | YES |  |
+| uploaded_by | bigint | YES |  |
+| uploaded_at | timestamp without time zone | NO | now() |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (request_id) REFERENCES repair_request(id) ON DELETE CASCADE
+- FOREIGN KEY (uploaded_by) REFERENCES users(id)
+
+### repair_request_item (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| request_id | bigint | NO |  |
+| line_no | integer | NO |  |
+| machine_name | character varying(100) | NO |  |
+| machine_code | character varying(50) | YES |  |
+| qty | numeric(18,4) | NO | 1 |
+| unit | character varying(50) | YES |  |
+| symptom | character varying(1000) | NO |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (request_id, line_no)
+- FOREIGN KEY (request_id) REFERENCES repair_request(id) ON DELETE CASCADE
+- CHECK ((qty > (0)::numeric))
+
+### repair_request_number_counter (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| year_month | character varying(6) | NO |  |
+| last_seq | integer | NO | 0 |
+
+- PRIMARY KEY (year_month)
+
+### repair_request_status_log (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO | nextval('repair_request_status_log_id_seq'::regclass) |
+| request_id | bigint | NO |  |
+| from_status | character varying(30) | YES |  |
+| to_status | character varying(30) | NO |  |
+| changed_by | bigint | YES |  |
+| changed_at | timestamp without time zone | NO | now() |
+| remarks | text | YES |  |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (changed_by) REFERENCES users(id)
+- FOREIGN KEY (request_id) REFERENCES repair_request(id) ON DELETE CASCADE
+
+### requisition (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO | nextval('requisition_id_seq'::regclass) |
+| req_no | character varying(30) | NO |  |
+| project_code | character varying(20) | NO |  |
+| warehouse_code | character varying(20) | NO |  |
+| requester_id | bigint | NO |  |
+| req_date | date | NO | CURRENT_DATE |
+| purpose | text | YES |  |
+| status | character varying(20) | NO | 'DRAFT'::character varying |
+| checked_by | bigint | YES |  |
+| checked_at | timestamp without time zone | YES |  |
+| remarks | text | YES |  |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | NO |  |
+| updated_by | bigint | YES |  |
+| is_stock_house | boolean | NO | false |
+| container_no | character varying(100) | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (req_no)
+- FOREIGN KEY (checked_by) REFERENCES users(id)
+- FOREIGN KEY (project_code) REFERENCES project(project_code)
+- FOREIGN KEY (requester_id) REFERENCES users(id)
+- CHECK (((is_stock_house = false) OR (container_no IS NOT NULL)))
+- CHECK (((status)::text = ANY ((ARRAY['DRAFT'::character varying, 'SUBMITTED'::character varying, 'ISSUED'::character varying, 'CANCELLED'::character varying])::text[])))
+
+### requisition_line (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO | nextval('requisition_line_id_seq'::regclass) |
+| req_id | bigint | NO |  |
+| line_no | integer | YES |  |
+| stock_item_id | bigint | YES |  |
+| mat_code | character varying(20) | NO |  |
+| unit | character varying(50) | YES |  |
+| qty_requested | numeric(18,4) | NO |  |
+| qty_issued | numeric(18,4) | NO | 0 |
+| unit_cost | numeric(18,4) | YES |  |
+| total_cost | numeric(18,4) | YES |  |
+| remarks | text | YES |  |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (req_id) REFERENCES requisition(id)
+- FOREIGN KEY (stock_item_id) REFERENCES stock_item(id)
+
+### requisition_status_log (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO | nextval('requisition_status_log_id_seq'::regclass) |
+| req_id | bigint | NO |  |
+| from_status | character varying(30) | YES |  |
+| to_status | character varying(30) | NO |  |
+| changed_by | bigint | NO |  |
+| changed_at | timestamp without time zone | NO | now() |
+| remarks | text | YES |  |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (changed_by) REFERENCES users(id)
+- FOREIGN KEY (req_id) REFERENCES requisition(id)
+
+### ret_number_counter (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| year_month | character varying | NO |  |
+| last_seq | integer | NO | 0 |
+
+- PRIMARY KEY (year_month)
+
+### rfq (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| rfq_no | character varying(30) | NO |  |
+| rfq_date | date | NO | CURRENT_DATE |
+| pr_id | bigint | YES |  |
+| status | character varying(20) | NO | 'SENT'::character varying |
+| remarks | text | YES |  |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | NO |  |
+| updated_by | bigint | YES |  |
+| supplier_id | integer | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (rfq_no)
+- FOREIGN KEY (supplier_id) REFERENCES supplier(id)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (pr_id) REFERENCES purchase_request(id)
+- FOREIGN KEY (updated_by) REFERENCES users(id)
+- CHECK (((status)::text = ANY (ARRAY['SENT'::text, 'RECEIVED'::text, 'SELECTED'::text, 'REJECTED'::text])))
+
+### rfq_line (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| rfq_id | bigint | NO |  |
+| line_no | integer | NO |  |
+| mat_code | character varying(20) | NO |  |
+| qty | numeric(18,4) | NO |  |
+| unit_price | numeric(18,4) | YES |  |
+| currency | character varying(10) | YES | 'THB'::character varying |
+| lead_time_days | integer | YES |  |
+| remarks | text | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (rfq_id, line_no)
+- FOREIGN KEY (mat_code) REFERENCES material_code(mat_code) DEFERRABLE
+- FOREIGN KEY (rfq_id) REFERENCES rfq(id) ON DELETE CASCADE
+
+### role_menu_permissions (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO | nextval('role_menu_permissions_id_seq'::regclass) |
+| role_id | bigint | NO |  |
+| menu_id | bigint | NO |  |
+| can_read | boolean | NO | false |
+| can_write | boolean | NO | false |
+| can_update | boolean | NO | false |
+| can_delete | boolean | NO | false |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (role_id, menu_id)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (menu_id) REFERENCES menus(id) ON DELETE CASCADE
+- FOREIGN KEY (role_id) REFERENCES roles(id) ON DELETE CASCADE
+- FOREIGN KEY (updated_by) REFERENCES users(id)
+
+### role_menus (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| role_id | bigint | NO |  |
+| menu_id | bigint | NO |  |
+| created_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+
+- PRIMARY KEY (role_id, menu_id)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (menu_id) REFERENCES menus(id) ON DELETE CASCADE
+- FOREIGN KEY (role_id) REFERENCES roles(id) ON DELETE CASCADE
+
+### role_permissions (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| role_id | bigint | NO |  |
+| permission_id | bigint | NO |  |
+| created_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+
+- PRIMARY KEY (role_id, permission_id)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (permission_id) REFERENCES permissions(id) ON DELETE CASCADE
+- FOREIGN KEY (role_id) REFERENCES roles(id) ON DELETE CASCADE
+
+### roles (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| role_code | character varying(100) | NO |  |
+| role_name | character varying(255) | NO |  |
+| description | text | YES |  |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+| is_active | boolean | NO | true |
+| level | integer | NO | 0 |
+| department | character varying(100) | YES |  |
+| dept_code | character varying(50) | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (role_code)
+- FOREIGN KEY (dept_code) REFERENCES departments(dept_code) ON UPDATE CASCADE
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (dept_code) REFERENCES departments(dept_code) ON UPDATE CASCADE
+- FOREIGN KEY (updated_by) REFERENCES users(id)
+
+### schema_migrations (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| version | text | NO |  |
+| applied_at | timestamp with time zone | NO | now() |
+| baseline | boolean | NO | false |
+
+- PRIMARY KEY (version)
+
+### spec_size (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | integer | NO | nextval('spec_size_id_seq'::regclass) |
+| spec_code | character varying(10) | NO |  |
+| mat_name_id | integer | NO |  |
+| spec_description | character varying(200) | NO |  |
+| is_active | boolean | NO | true |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (spec_code, mat_name_id)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (mat_name_id) REFERENCES mat_name(id)
+- FOREIGN KEY (updated_by) REFERENCES users(id)
+
+### stock_category (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| code | character varying(20) | NO |  |
+| name | character varying(100) | NO |  |
+| description | text | YES |  |
+| is_active | boolean | NO | true |
+| created_at | timestamp without time zone | NO | now() |
+
+- PRIMARY KEY (id)
+- UNIQUE (code)
+
+### stock_count (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| count_no | character varying(30) | NO |  |
+| warehouse_code | character varying(20) | NO |  |
+| count_date | date | NO |  |
+| status | character varying(20) | NO | 'DRAFT'::character varying |
+| remarks | text | YES |  |
+| approved_by | bigint | YES |  |
+| approved_at | timestamp without time zone | YES |  |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | NO |  |
+| updated_by | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (count_no)
+- FOREIGN KEY (approved_by) REFERENCES users(id)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (updated_by) REFERENCES users(id)
+- FOREIGN KEY (warehouse_code) REFERENCES warehouse(warehouse_code)
+- CHECK (((status)::text = ANY (ARRAY['DRAFT'::text, 'IN_PROGRESS'::text, 'COMPLETED'::text])))
+
+### stock_count_line (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| count_id | bigint | NO |  |
+| mat_code | character varying(20) | NO |  |
+| zone_id | integer | YES |  |
+| qty_system | numeric(18,4) | YES |  |
+| qty_counted | numeric(18,4) | YES |  |
+| qty_diff | numeric(18,4) | YES | (qty_counted - qty_system) |
+| remarks | text | YES |  |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (count_id) REFERENCES stock_count(id) ON DELETE CASCADE
+- FOREIGN KEY (mat_code) REFERENCES material_code(mat_code) DEFERRABLE
+- FOREIGN KEY (zone_id) REFERENCES storage_zone(id)
+
+### stock_inventory (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| item_id | bigint | NO |  |
+| location_code | character varying(20) | NO |  |
+| warehouse_code | character varying(20) | NO |  |
+| qty_on_hand | numeric(18,4) | NO | 0 |
+| qty_reserved | numeric(18,4) | NO | 0 |
+| qty_available | numeric(18,4) | YES | (qty_on_hand - qty_reserved) |
+| updated_at | timestamp without time zone | NO | now() |
+
+- PRIMARY KEY (id)
+- UNIQUE (item_id, location_code)
+- FOREIGN KEY (item_id) REFERENCES stock_item(id)
+- FOREIGN KEY (location_code) REFERENCES location(location_code)
+- CHECK ((qty_on_hand >= (0)::numeric))
+- CHECK ((qty_reserved >= (0)::numeric))
+
+### stock_item (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| mat_code | character varying(30) | NO |  |
+| item_name | character varying(255) | NO |  |
+| description | text | YES |  |
+| category_id | bigint | YES |  |
+| item_type | character varying(20) | NO | 'RETURNABLE'::character varying |
+| tracking_type | character varying(10) | NO | 'sku'::character varying |
+| unit | character varying(50) | NO |  |
+| qty | numeric(18,4) | NO | 0 |
+| qr_code | text | YES |  |
+| is_active | boolean | NO | true |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+| unit_cost | numeric(18,4) | NO | 0 |
+| warehouse_code | character varying(20) | NO | 'FAC-S'::character varying |
+| location_code | character varying(20) | NO | 'SAL'::character varying |
+| description_store | text | YES |  |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (category_id) REFERENCES stock_category(id) ON DELETE SET NULL
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (location_code) REFERENCES location(location_code)
+- FOREIGN KEY (updated_by) REFERENCES users(id)
+- CHECK ((qty >= (0)::numeric))
+- CHECK (((tracking_type)::text = ANY (ARRAY['sku'::text, 'serial'::text])))
+- CHECK (((item_type)::text = ANY (ARRAY['RETURNABLE'::text, 'CONSUMABLE'::text])))
+- CHECK ((unit_cost >= (0)::numeric))
+
+### stock_item_image (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO | nextval('stock_item_image_id_seq'::regclass) |
+| item_id | bigint | NO |  |
+| file_path | text | NO |  |
+| file_name | character varying(255) | YES |  |
+| is_primary | boolean | NO | false |
+| sort_order | integer | NO | 0 |
+| created_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (item_id) REFERENCES stock_item(id) ON DELETE CASCADE
+
+### stock_item_qty_backup_20261011 (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | YES |  |
+| mat_code | character varying(30) | YES |  |
+| item_name | character varying(255) | YES |  |
+| description | text | YES |  |
+| category_id | bigint | YES |  |
+| item_type | character varying(20) | YES |  |
+| tracking_type | character varying(10) | YES |  |
+| unit | character varying(50) | YES |  |
+| qty | numeric(18,4) | YES |  |
+| qr_code | text | YES |  |
+| is_active | boolean | YES |  |
+| created_at | timestamp without time zone | YES |  |
+| updated_at | timestamp without time zone | YES |  |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+| unit_cost | numeric(18,4) | YES |  |
+| warehouse_code | character varying(20) | YES |  |
+| location_code | character varying(20) | YES |  |
+| description_store | text | YES |  |
+
+### stock_reservation (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| reservation_no | character varying(30) | NO |  |
+| item_id | bigint | NO |  |
+| location_code | character varying(20) | NO |  |
+| qty_reserved | numeric(18,4) | NO |  |
+| qty_fulfilled | numeric(18,4) | NO | 0 |
+| status | character varying(20) | NO | 'PENDING'::character varying |
+| requested_by | bigint | NO |  |
+| needed_by | date | YES |  |
+| purpose | text | YES |  |
+| ref_doc_type | character varying(20) | YES |  |
+| ref_doc_id | bigint | YES |  |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| cancelled_at | timestamp without time zone | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (reservation_no)
+- FOREIGN KEY (item_id) REFERENCES stock_item(id)
+- FOREIGN KEY (location_code) REFERENCES location(location_code)
+- FOREIGN KEY (requested_by) REFERENCES users(id)
+- CHECK ((qty_reserved > (0)::numeric))
+- CHECK (((status)::text = ANY (ARRAY['PENDING'::text, 'CONFIRMED'::text, 'CANCELLED'::text, 'FULFILLED'::text])))
+
+### stock_transaction (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| txn_no | character varying(30) | NO |  |
+| txn_type | character varying(20) | NO |  |
+| item_id | bigint | NO |  |
+| from_location | character varying(20) | YES |  |
+| to_location | character varying(20) | YES |  |
+| qty | numeric(18,4) | NO |  |
+| ref_doc_type | character varying(20) | YES |  |
+| ref_doc_id | bigint | YES |  |
+| remarks | text | YES |  |
+| txn_date | date | NO | CURRENT_DATE |
+| created_at | timestamp without time zone | NO | now() |
+| created_by | bigint | NO |  |
+| qty_before | numeric(18,4) | YES |  |
+| qty_after | numeric(18,4) | YES |  |
+| reversed_at | timestamp without time zone | YES |  |
+| receive_document_id | bigint | YES |  |
+| return_document_id | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (txn_no)
+- FOREIGN KEY (receive_document_id) REFERENCES ic_po_receive_document(id)
+- FOREIGN KEY (return_document_id) REFERENCES ic_po_return_document(id)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (item_id) REFERENCES stock_item(id)
+- CHECK ((qty > (0)::numeric))
+- CHECK (((txn_type)::text = ANY (ARRAY['IN'::text, 'OUT'::text, 'TRANSFER'::text, 'ADJUST_PLUS'::text, 'ADJUST_MINUS'::text, 'BORROW_OUT'::text, 'BORROW_RETURN'::text])))
+
+### stock_transfer (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| transfer_no | character varying(30) | NO |  |
+| transfer_type | character varying(20) | NO |  |
+| transfer_date | date | NO |  |
+| from_warehouse_code | character varying(20) | YES |  |
+| from_project_code | character varying(20) | YES |  |
+| to_warehouse_code | character varying(20) | YES |  |
+| to_project_code | character varying(20) | YES |  |
+| requested_by | bigint | NO |  |
+| purpose | text | YES |  |
+| remarks | text | YES |  |
+| status | character varying(20) | NO | 'DRAFT'::character varying |
+| checked_by | bigint | YES |  |
+| checked_at | timestamp without time zone | YES |  |
+| created_by | bigint | NO |  |
+| updated_by | bigint | YES |  |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+
+- PRIMARY KEY (id)
+- UNIQUE (transfer_no)
+- FOREIGN KEY (checked_by) REFERENCES users(id)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (requested_by) REFERENCES users(id)
+- FOREIGN KEY (updated_by) REFERENCES users(id)
+
+### stock_transfer_line (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| transfer_id | bigint | NO |  |
+| line_no | integer | NO |  |
+| item_id | bigint | NO |  |
+| mat_code | character varying(30) | NO |  |
+| unit | character varying(50) | YES |  |
+| qty_requested | numeric | NO |  |
+| qty_confirmed | numeric | YES |  |
+| remarks | text | YES |  |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (item_id) REFERENCES stock_item(id)
+- FOREIGN KEY (transfer_id) REFERENCES stock_transfer(id)
+
+### stock_transfer_status_log (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| transfer_id | bigint | NO |  |
+| from_status | character varying(20) | YES |  |
+| to_status | character varying(20) | NO |  |
+| changed_by | bigint | NO |  |
+| created_at | timestamp without time zone | NO | now() |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (changed_by) REFERENCES users(id)
+- FOREIGN KEY (transfer_id) REFERENCES stock_transfer(id)
+
+### storage_zone (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | integer | NO | nextval('storage_zone_id_seq'::regclass) |
+| warehouse_id | integer | NO |  |
+| zone_code | character varying(30) | NO |  |
+| zone_name | character varying(100) | NO |  |
+| zone_type | character varying(50) | YES |  |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (warehouse_id, zone_code)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (updated_by) REFERENCES users(id)
+- FOREIGN KEY (warehouse_id) REFERENCES warehouse(id)
+- CHECK (((zone_type)::text = ANY (ARRAY['rack'::text, 'shelf'::text, 'bin'::text, 'area'::text])))
+
+### subgroup (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | integer | NO | nextval('subgroup_id_seq'::regclass) |
+| subgroup_code | character varying(10) | NO |  |
+| group_id | integer | NO |  |
+| subgroup_name | character varying(100) | NO |  |
+| is_active | boolean | NO | true |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (subgroup_code)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (group_id) REFERENCES mat_group(id)
+- FOREIGN KEY (updated_by) REFERENCES users(id)
+
+### supplier (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | integer | NO | nextval('supplier_id_seq'::regclass) |
+| supplier_name | character varying(200) | NO |  |
+| tax_id | character varying(50) | YES |  |
+| address | text | YES |  |
+| contact_name | character varying(200) | YES |  |
+| contact_phone | character varying(50) | YES |  |
+| contact_email | character varying(200) | YES |  |
+| payment_terms | character varying(100) | YES |  |
+| is_active | boolean | NO | true |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+| office_phone | character varying(50) | YES |  |
+| fax | character varying(50) | YES |  |
+| currency | character varying(10) | YES | 'BH'::character varying |
+| sales_person | character varying | YES |  |
+| sales_person_phone | character varying(50) | YES |  |
+| remarks | text | YES |  |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (updated_by) REFERENCES users(id)
+- CHECK (((currency)::text = ANY ((ARRAY['BH'::character varying, 'US'::character varying])::text[])))
+
+### unit (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | integer | NO | nextval('unit_id_seq'::regclass) |
+| unit_code | character varying(10) | NO |  |
+| unit_name | character varying(50) | NO |  |
+| is_active | boolean | NO | true |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (unit_code)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (updated_by) REFERENCES users(id)
+
+### user_menu_permissions (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| user_id | bigint | NO |  |
+| menu_id | bigint | NO |  |
+| can_read | boolean | NO | false |
+| can_write | boolean | NO | false |
+| can_update | boolean | NO | false |
+| can_delete | boolean | NO | false |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (user_id, menu_id)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (menu_id) REFERENCES menus(id) ON DELETE CASCADE
+- FOREIGN KEY (updated_by) REFERENCES users(id)
+- FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+
+### user_permissions (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| user_id | bigint | NO |  |
+| permission_id | bigint | NO |  |
+| is_allow | boolean | NO |  |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+
+- PRIMARY KEY (user_id, permission_id)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (permission_id) REFERENCES permissions(id) ON DELETE CASCADE
+- FOREIGN KEY (updated_by) REFERENCES users(id)
+- FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+
+### user_roles (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| user_id | bigint | NO |  |
+| role_id | bigint | NO |  |
+| created_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+
+- PRIMARY KEY (user_id, role_id)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (role_id) REFERENCES roles(id) ON DELETE CASCADE
+- FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+
+### user_warehouse (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| user_id | bigint | NO |  |
+| warehouse_code | character varying(30) | NO |  |
+| created_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+
+- PRIMARY KEY (user_id, warehouse_code)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+- FOREIGN KEY (warehouse_code) REFERENCES warehouse(warehouse_code) ON UPDATE CASCADE ON DELETE CASCADE
+
+### users (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| username | character varying(100) | NO |  |
+| full_name | character varying(255) | NO |  |
+| email | character varying(255) | YES |  |
+| password_hash | text | YES |  |
+| is_active | boolean | NO | true |
+| location_code | character varying(20) | YES |  |
+| employee_code | character varying(50) | YES |  |
+| department | character varying(200) | YES |  |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+| dept_code | character varying(50) | YES |  |
+| signature_path | text | YES |  |
+| signature_mime | character varying(50) | YES |  |
+| signature_updated_at | timestamp without time zone | YES |  |
+| full_name_th | character varying(255) | YES |  |
+| phone | character varying(30) | YES |  |
+| is_sc_project | boolean | NO | false |
+| ref_see_project | boolean | NO | true |
+| ref_see_production | boolean | NO | true |
+
+- PRIMARY KEY (id)
+- UNIQUE (username)
+- FOREIGN KEY (dept_code) REFERENCES departments(dept_code) ON UPDATE CASCADE
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (dept_code) REFERENCES departments(dept_code) ON UPDATE CASCADE
+- FOREIGN KEY (updated_by) REFERENCES users(id)
+
+### warehouse (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | integer | NO | nextval('warehouse_id_seq'::regclass) |
+| warehouse_code | character varying(20) | NO |  |
+| warehouse_name | character varying(200) | NO |  |
+| address | text | YES |  |
+| is_active | boolean | NO | true |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (warehouse_code)
+- FOREIGN KEY (created_by) REFERENCES users(id)
+- FOREIGN KEY (updated_by) REFERENCES users(id)
+
+### wht_income_type (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | integer | NO |  |
+| code | character varying(30) | NO |  |
+| label_th | character varying(150) | NO |  |
+| rate | numeric(5,2) | NO |  |
+| sort_order | integer | NO | 0 |
+| is_active | boolean | NO | true |
+| created_at | timestamp with time zone | NO | now() |
+
+- PRIMARY KEY (id)
+- UNIQUE (code)
+- CHECK (((rate > (0)::numeric) AND (rate <= (15)::numeric)))
+
+### wo_contractor_log (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| wo_id | bigint | YES |  |
+| project_code | character varying(20) | YES |  |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+| po_id | bigint | YES |  |
+| pc_id | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (pc_id) REFERENCES petty_cash_requisition(id)
+- FOREIGN KEY (po_id) REFERENCES purchase_order(id)
+- FOREIGN KEY (project_code) REFERENCES project(project_code)
+- FOREIGN KEY (wo_id) REFERENCES work_order(id)
+- CHECK ((((((wo_id IS NOT NULL))::integer + ((po_id IS NOT NULL))::integer) + ((pc_id IS NOT NULL))::integer) = 1))
+
+### wo_contractor_log_attachment (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO | nextval('wo_contractor_log_attachment_id_seq'::regclass) |
+| log_id | bigint | NO |  |
+| file_name | character varying(255) | NO |  |
+| file_path | text | NO |  |
+| file_size | bigint | YES |  |
+| file_type | character varying(100) | YES |  |
+| uploaded_by | bigint | YES |  |
+| uploaded_at | timestamp without time zone | NO | now() |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (log_id) REFERENCES wo_contractor_log(id) ON DELETE CASCADE
+
+### wo_contractor_log_bill (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| log_id | bigint | NO |  |
+| bill_type | character varying(20) | NO |  |
+| installment_no | integer | YES |  |
+| ap_voucher_no | character varying(50) | YES |  |
+| pay_to | character varying(200) | YES |  |
+| credit_term_days | integer | YES |  |
+| description | text | YES |  |
+| progress_installment_no | integer | YES |  |
+| wht_type | character varying(50) | YES |  |
+| subtotal | numeric(18,2) | NO | 0 |
+| net_amount | numeric(18,2) | NO | 0 |
+| status | character varying(20) | NO | 'DRAFT'::character varying |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+| progress_note | character varying(500) | YES |  |
+| retention_mode | character varying(10) | NO | 'EVERY'::character varying |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (log_id) REFERENCES wo_contractor_log(id) ON DELETE CASCADE
+- CHECK (((bill_type)::text = ANY ((ARRAY['ADV'::character varying, 'PROGRESS'::character varying, 'RETENTION'::character varying])::text[])))
+- CHECK (((retention_mode)::text = ANY ((ARRAY['EVERY'::character varying, 'ONCE'::character varying])::text[])))
+- CHECK (((status)::text = ANY ((ARRAY['DRAFT'::character varying, 'SAVED'::character varying])::text[])))
+
+### wo_contractor_log_bill_invoice (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| bill_id | bigint | NO |  |
+| line_no | integer | NO |  |
+| invoice_no | character varying(50) | YES |  |
+| invoice_date | date | YES |  |
+| delivery_date | date | YES |  |
+| bill_date | date | YES |  |
+| pay_date | date | YES |  |
+| invoice_amount | numeric(15,2) | YES |  |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (bill_id) REFERENCES wo_contractor_log_bill(id) ON DELETE CASCADE
+
+### wo_contractor_log_bill_line (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| bill_id | bigint | NO |  |
+| line_code | character varying(20) | NO |  |
+| percent | numeric(7,2) | YES |  |
+| amount | numeric(18,2) | NO | 0 |
+
+- PRIMARY KEY (id)
+- UNIQUE (bill_id, line_code)
+- FOREIGN KEY (bill_id) REFERENCES wo_contractor_log_bill(id) ON DELETE CASCADE
+- CHECK (((line_code)::text = ANY ((ARRAY['ADV'::character varying, 'PROGRESS'::character varying, 'ADV_DEDUCT'::character varying, 'VAT'::character varying, 'RETENTION'::character varying, 'WHT'::character varying, 'OTHER'::character varying])::text[])))
+
+### wo_contractor_log_term (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| log_id | bigint | NO |  |
+| item_type | character varying(20) | NO |  |
+| percent | numeric(7,2) | YES |  |
+| amount | numeric(18,2) | YES |  |
+| accumulate | numeric(18,2) | YES |  |
+| balance | numeric(18,2) | YES |  |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+
+- PRIMARY KEY (id)
+- UNIQUE (log_id, item_type)
+- FOREIGN KEY (log_id) REFERENCES wo_contractor_log(id) ON DELETE CASCADE
+- CHECK (((item_type)::text = ANY ((ARRAY['CONTRACT'::character varying, 'ADVANCE'::character varying, 'RETENTION'::character varying])::text[])))
+
+### wo_number_counter (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| year_month | character varying(6) | NO |  |
+| last_seq | integer | NO | 0 |
+
+- PRIMARY KEY (year_month)
+
+### work_order (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| wo_no | character varying(30) | NO |  |
+| wo_date | date | NO | CURRENT_DATE |
+| employer_name | character varying(200) | NO |  |
+| project_code | character varying(20) | YES |  |
+| project_scope_text | text | YES |  |
+| supplier_name | character varying(200) | NO |  |
+| contact_person | character varying(100) | YES |  |
+| supplier_address | text | YES |  |
+| supplier_phone | character varying(50) | YES |  |
+| contract_type | character varying(20) | NO | 'LABOR_MATERIAL'::character varying |
+| work_system | text[] | NO |  |
+| contract_description | text | YES |  |
+| contract_amount | numeric(18,2) | NO | 0 |
+| vat_rate | numeric(5,2) | NO | 7.00 |
+| wht_rate | numeric(5,2) | NO | 3.00 |
+| advance_pct | numeric(5,2) | NO | 0 |
+| advance_amount | numeric(18,2) | NO | 0 |
+| progress_payment_note | text | YES |  |
+| retention_pct | numeric(5,2) | NO | 5.00 |
+| advance_deduct_pct | numeric(5,2) | NO | 0 |
+| other_deduction_note | text | YES |  |
+| start_date | date | YES |  |
+| duration_days | integer | YES |  |
+| end_date | date | YES |  |
+| penalty_pct_per_day | numeric(5,2) | NO | 0 |
+| warranty_years | integer | NO | 1 |
+| ref_no | character varying(50) | YES |  |
+| other_terms | text | YES |  |
+| cost_code | character varying(50) | YES |  |
+| status | character varying(20) | NO | 'DRAFT'::character varying |
+| entered_by | bigint | YES |  |
+| entered_at | timestamp without time zone | YES |  |
+| section_head_id | bigint | YES |  |
+| section_head_signed_at | timestamp without time zone | YES |  |
+| authorized_by | bigint | YES |  |
+| authorized_at | timestamp without time zone | YES |  |
+| subcontractor_signed_name | character varying(200) | YES |  |
+| subcontractor_signed_at | timestamp without time zone | YES |  |
+| remarks | text | YES |  |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | NO |  |
+| updated_by | bigint | YES |  |
+| use_discount | boolean | NO | false |
+| discount_type | character varying(10) | NO | 'pct'::character varying |
+| use_vat | boolean | NO | false |
+| use_wht | boolean | NO | false |
+| total_amount | numeric(18,4) | NO | 0 |
+| discount_amount | numeric(18,4) | NO | 0 |
+| vat_amount | numeric(18,4) | NO | 0 |
+| wht_amount | numeric(18,4) | NO | 0 |
+| net_amount | numeric(18,4) | NO | 0 |
+| supplier_id | integer | YES |  |
+| project_name_text | character varying(200) | YES |  |
+| advance_deduct_amount | numeric(18,2) | NO | 0 |
+| approver_id | bigint | YES |  |
+| has_penalty | boolean | NO | false |
+| warranty_note | text | YES |  |
+| pr_id | bigint | YES |  |
+| advance_return_pct | numeric(5,2) | NO | 0 |
+
+- PRIMARY KEY (id)
+- UNIQUE (wo_no)
+- FOREIGN KEY (supplier_id) REFERENCES supplier(id)
+- FOREIGN KEY (approver_id) REFERENCES users(id)
+- FOREIGN KEY (pr_id) REFERENCES purchase_request(id)
+- CHECK (((advance_return_pct >= (0)::numeric) AND (advance_return_pct <= (100)::numeric)))
+- CHECK (((contract_type)::text = ANY ((ARRAY['LABOR_MATERIAL'::character varying, 'LABOR_ONLY'::character varying, 'RENTAL'::character varying, 'SERVICE'::character varying])::text[])))
+- CHECK (((status)::text = ANY (ARRAY['DRAFT'::text, 'PENDING_APPROVAL'::text, 'APPROVED'::text, 'REJECTED'::text, 'PENDING_REAPPROVAL'::text, 'CANCELLED'::text])))
+- CHECK (((cardinality(work_system) >= 1) AND (work_system <@ ARRAY['MS'::text, 'EE'::text, 'SN'::text, 'FF'::text, 'GS'::text, 'AC'::text, 'CS'::text, 'AR'::text, 'G'::text])))
+- CHECK (((discount_type)::text = ANY ((ARRAY['pct'::character varying, 'amt'::character varying])::text[])))
+
+### work_order_attachment (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| wo_id | bigint | NO |  |
+| file_name | character varying(255) | NO |  |
+| file_path | character varying(500) | NO |  |
+| file_size | bigint | YES |  |
+| file_type | character varying(50) | YES |  |
+| uploaded_at | timestamp without time zone | NO | now() |
+| uploaded_by | bigint | NO |  |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (wo_id) REFERENCES work_order(id)
+
+### work_order_cost_code (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| wo_id | bigint | NO |  |
+| cost_code | character varying(50) | NO |  |
+| remarks | character varying(255) | YES |  |
+| created_at | timestamp without time zone | NO | now() |
+| created_by | bigint | NO |  |
+
+- PRIMARY KEY (id)
+- UNIQUE (wo_id, cost_code)
+- FOREIGN KEY (wo_id) REFERENCES work_order(id)
+
+### work_order_edit_log (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| wo_id | bigint | NO |  |
+| edited_by | bigint | NO |  |
+| reason | text | NO |  |
+| edited_at | timestamp without time zone | NO | now() |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (edited_by) REFERENCES users(id)
+- FOREIGN KEY (wo_id) REFERENCES work_order(id) ON DELETE CASCADE
+
+### work_order_line (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| wo_id | bigint | NO |  |
+| sort_order | integer | NO |  |
+| cost_code | character varying(50) | NO |  |
+| description | text | YES |  |
+| qty | numeric(18,4) | NO |  |
+| unit_price | numeric(18,4) | NO |  |
+| amount | numeric(18,4) | YES | (qty * unit_price) |
+| disc | numeric(18,4) | NO | 0 |
+| disc_type | character varying(10) | NO | 'pct'::character varying |
+| vat_rate | numeric(5,2) | YES |  |
+| wht_rate | numeric(5,2) | YES |  |
+| created_at | timestamp without time zone | NO | now() |
+| created_by | bigint | NO |  |
+| remarks | text | YES |  |
+| unit | character varying(20) | YES |  |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (wo_id) REFERENCES work_order(id)
+- CHECK (((wht_rate IS NULL) OR (wht_rate = ANY (ARRAY[(1)::numeric, (3)::numeric, (5)::numeric]))))
+- CHECK (((disc_type)::text = ANY ((ARRAY['pct'::character varying, 'amt'::character varying])::text[])))
+- CHECK ((qty > (0)::numeric))
+- CHECK ((unit_price >= (0)::numeric))
+- CHECK (((wht_rate IS NULL) OR (wht_rate = ANY (ARRAY[(1)::numeric, (3)::numeric, (5)::numeric]))))
+
+### work_order_payment_installment (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO | nextval('work_order_payment_installment_id_seq'::regclass) |
+| wo_id | bigint | NO |  |
+| installment_no | integer | NO |  |
+| description | text | YES |  |
+| percent_of_contract | numeric(5,2) | YES |  |
+| amount | numeric(18,2) | NO | 0 |
+| due_date | date | YES |  |
+| payment_status | character varying(20) | NO | 'UNPAID'::character varying |
+| paid_date | date | YES |  |
+| remarks | text | YES |  |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (wo_id) REFERENCES work_order(id)
+
+### work_order_penalty (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO | nextval('work_order_penalty_id_seq'::regclass) |
+| wo_id | bigint | NO |  |
+| description | text | YES |  |
+| percent_per_day | numeric(5,2) | YES |  |
+| contract_start_date | date | YES |  |
+| contract_end_date | date | YES |  |
+| remarks | text | YES |  |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (wo_id) REFERENCES work_order(id)
+
+### work_order_retention (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO | nextval('work_order_retention_id_seq'::regclass) |
+| wo_id | bigint | NO |  |
+| description | text | YES |  |
+| percent_of_contract | numeric(5,2) | YES |  |
+| amount | numeric(18,2) | NO | 0 |
+| remarks | text | YES |  |
+| created_at | timestamp without time zone | NO | now() |
+| updated_at | timestamp without time zone | NO | now() |
+| created_by | bigint | YES |  |
+| updated_by | bigint | YES |  |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (wo_id) REFERENCES work_order(id)
+
+### work_order_status_log (schema)
+
+| column | type | null | default |
+|---|---|---|---|
+| id | bigint | NO |  |
+| wo_id | bigint | NO |  |
+| from_status | character varying(20) | YES |  |
+| to_status | character varying(20) | NO |  |
+| changed_by | bigint | NO |  |
+| changed_at | timestamp without time zone | NO | now() |
+| remarks | text | YES |  |
+
+- PRIMARY KEY (id)
+- FOREIGN KEY (wo_id) REFERENCES work_order(id)
+
+<!-- SCHEMA:END -->

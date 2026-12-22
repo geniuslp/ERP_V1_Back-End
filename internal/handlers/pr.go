@@ -637,6 +637,42 @@ func requireNoActivePOLink(ctx context.Context, q pgQuerier, prID int64) error {
 	return fiber.NewError(fiber.StatusConflict, msg)
 }
 
+// fetchLinkedWOs returns the numbers of the live work orders that took this PR (a WO takes the whole PR by
+// work_order.pr_id; CANCELLED / REJECTED ones do not count — same rule as sqlPRNotUsedByWO).
+func fetchLinkedWOs(ctx context.Context, q pgQuerier, prID int64) ([]string, error) {
+	rows, err := q.Query(ctx, `
+		SELECT w.wo_no FROM work_order w
+		WHERE w.pr_id = $1 AND w.status NOT IN ('CANCELLED','REJECTED')
+		ORDER BY w.wo_no`, prID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []string{}
+	for rows.Next() {
+		var no string
+		if err := rows.Scan(&no); err != nil {
+			return nil, err
+		}
+		out = append(out, no)
+	}
+	return out, rows.Err()
+}
+
+// requireNoActiveWOLink returns 409 (plain Thai message, no SQL wording) when a live work order took this PR.
+// Called before a PR is edited, reopened or deleted — NOT before submit-for-approval, so a PR that was already
+// pulled back to DRAFT while its WO exists can still be sent for approval again.
+func requireNoActiveWOLink(ctx context.Context, q pgQuerier, prID int64) error {
+	wos, err := fetchLinkedWOs(ctx, q, prID)
+	if err != nil {
+		return err
+	}
+	if len(wos) == 0 {
+		return nil
+	}
+	return fiber.NewError(fiber.StatusConflict, "ไม่สามารถแก้ไขได้ เนื่องจากมี WO ผูกอยู่ กรุณายกเลิก WO ก่อน: "+strings.Join(wos, ", "))
+}
+
 // lockPRLines serialises with PO creation (which locks the same PR lines FOR UPDATE), so the
 // active-PO-link check that follows cannot miss a PO committed concurrently.
 func lockPRLines(ctx context.Context, tx pgx.Tx, prID int64) error {
@@ -1162,6 +1198,9 @@ func (h *PRHandler) Reopen(c *fiber.Ctx) error {
 	if err := requireNoActivePOLink(ctx, tx, id); err != nil {
 		return err
 	}
+	if err := requireNoActiveWOLink(ctx, tx, id); err != nil {
+		return err
+	}
 	if err := reopenPRTx(ctx, tx, id, prNo, currentStatus, userID, "reopened for editing"); err != nil {
 		return err
 	}
@@ -1295,6 +1334,9 @@ func (h *PRHandler) Update(c *fiber.Ctx) error {
 	if err := requireNoActivePOLink(ctx, h.db, prID); err != nil {
 		return err
 	}
+	if err := requireNoActiveWOLink(ctx, h.db, prID); err != nil {
+		return err
+	}
 	{
 		stored, err := storedCostSubgroupIDs(ctx, h.db, "purchase_request_line", prID)
 		if err != nil {
@@ -1400,6 +1442,9 @@ func (h *PRHandler) Update(c *fiber.Ctx) error {
 		return err
 	}
 	if err := requireNoActivePOLink(ctx, tx, prID); err != nil {
+		return err
+	}
+	if err := requireNoActiveWOLink(ctx, tx, prID); err != nil {
 		return err
 	}
 	if currentStatus != "DRAFT" {
@@ -1694,6 +1739,10 @@ func (h *PRHandler) Delete(c *fiber.Ctx) error {
 	if len(blockingPOs) > 0 {
 		return fiber.NewError(fiber.StatusConflict,
 			fmt.Sprintf("ไม่สามารถลบ PR นี้ได้ เนื่องจากมี PO ที่ยังไม่ยกเลิกผูกอยู่: %s", strings.Join(blockingPOs, ", ")))
+	}
+
+	if err := requireNoActiveWOLink(ctx, tx, prID); err != nil {
+		return err
 	}
 
 	if _, err := tx.Exec(ctx,

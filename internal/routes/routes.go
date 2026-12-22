@@ -78,6 +78,7 @@ func Register(app *fiber.App, db *pgxpool.Pool, cfg *config.Config) {
 	master.Get("/materials", masterH.ListMaterials)
 	master.Post("/materials", matPerm("write"), masterH.CreateMaterial)
 	master.Post("/materials/bulk", matPerm("write"), masterH.BulkCreateMaterial)
+	master.Post("/materials/check-codes", matPerm("write"), masterH.CheckMaterialCodes)
 	master.Get("/materials/export", jwt, masterH.ExportMaterials)
 	master.Get("/materials/stats", masterH.GetMaterialStats)
 	master.Put("/materials/:code", matPerm("update"), masterH.UpdateMaterial)
@@ -322,6 +323,14 @@ func Register(app *fiber.App, db *pgxpool.Pool, cfg *config.Config) {
 	notifications.Put("/read-all", notificationH.MarkAllRead) // static route before /:id/read
 	notifications.Put("/:id/read", notificationH.MarkRead)
 	api.Get("/ws/notifications", notificationH.WSAuth, notificationH.WS())
+
+	// Admin: who receives phone notifications + per-user test push. /push-ack is public: the service worker has no
+	// token, the one-time random token in the path is the whole authorisation.
+	pushAdmin := api.Group("/admin/push-devices", jwt)
+	pushAdmin.Get("/", middleware.RequireMenuPermission(db, "MENU_ADMIN_PUSH_DEVICES", "read"), notificationH.PushAdminList)
+	pushAdmin.Get("/acks", middleware.RequireMenuPermission(db, "MENU_ADMIN_PUSH_DEVICES", "read"), notificationH.PushAdminAcks)
+	pushAdmin.Post("/:userId/test", middleware.RequireMenuPermission(db, "MENU_ADMIN_PUSH_DEVICES", "write"), notificationH.PushAdminTest)
+	api.Post("/push-ack/:token", notificationH.PushAck)
 
 	// Approval Request — my-status (backs Approve/Reject button gating on the frontend)
 	approvalReq := api.Group("/approval-request", jwt)

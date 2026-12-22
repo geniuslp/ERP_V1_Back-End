@@ -126,3 +126,60 @@ func (p *Pusher) Send(ctx context.Context, userID int64, it Item) {
 }
 
 func itoa(n int64) string { return strconv.FormatInt(n, 10) }
+
+// ProbeResult is what the push service answered for one device of a test notification.
+type ProbeResult struct {
+	SubID  int64  `json:"sub_id"`
+	Token  string `json:"token"`
+	Status int    `json:"status"` // HTTP status from the push service (0 = could not reach it)
+	OK     bool   `json:"ok"`
+	Gone   bool   `json:"gone"` // subscription expired: it has been deleted
+	Error  string `json:"error,omitempty"`
+}
+
+// ProbeTarget is one device to test.
+type ProbeTarget struct {
+	SubID    int64
+	Endpoint string
+	P256dh   string
+	Auth     string
+	Token    string
+	AckURL   string // the service worker POSTs here when the message arrives
+}
+
+// Probe sends a test notification to one device and reports the result (nothing is written to notification).
+func (p *Pusher) Probe(ctx context.Context, t ProbeTarget, title, body string) ProbeResult {
+	res := ProbeResult{SubID: t.SubID, Token: t.Token}
+	// force: show the banner even when the app is open on that device (see public/sw.js).
+	payload, _ := json.Marshal(map[string]any{
+		"title": title, "body": body, "link": "", "tag": "push-test", "force": true, "ack_url": t.AckURL,
+	})
+	resp, err := webpush.SendNotificationWithContext(ctx, payload, &webpush.Subscription{
+		Endpoint: t.Endpoint,
+		Keys:     webpush.Keys{P256dh: t.P256dh, Auth: t.Auth},
+	}, &webpush.Options{
+		Subscriber:      p.subject,
+		VAPIDPublicKey:  p.pub,
+		VAPIDPrivateKey: p.priv,
+		TTL:             10 * 60,
+		Urgency:         webpush.UrgencyHigh,
+	})
+	if err != nil {
+		res.Error = "ติดต่อบริการแจ้งเตือนไม่ได้"
+		return res
+	}
+	defer resp.Body.Close()
+	res.Status = resp.StatusCode
+	switch {
+	case resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone:
+		res.Gone = true
+		res.Error = "การสมัครรับหมดอายุ (ลบออกแล้ว)"
+		_, _ = p.db.Exec(context.Background(), `DELETE FROM push_subscription WHERE id = $1`, t.SubID)
+	case resp.StatusCode >= 300:
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 200))
+		res.Error = string(b)
+	default:
+		res.OK = true
+	}
+	return res
+}

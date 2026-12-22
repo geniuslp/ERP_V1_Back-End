@@ -195,6 +195,7 @@ func (h *PRApprovalHandler) List(c *fiber.Ctx) error {
 		PoConversionStatus string     `json:"po_conversion_status"`
 		HasActivePOLink    bool       `json:"has_active_po_link"`
 		LinkedPOs          []LinkedPO `json:"linked_pos"`
+		LinkedWOs          []string   `json:"linked_wos"` // live work orders that took the whole PR (block editing like linked_pos)
 		HasRemaining       bool       `json:"has_remaining"`
 		MemoPDID           *int64     `json:"memo_pd_id,omitempty"` // PR opened from a Memo PD (Production)
 		MemoPDNo           *string    `json:"memo_pd_no,omitempty"`
@@ -236,7 +237,9 @@ SELECT pr.id AS pr_id, pr.pr_no, pr.status,
        (ap.pr_id IS NOT NULL) AS has_active_po_link,
        COALESCE(ap.linked_pos, '[]'::jsonb) AS linked_pos,
        (`+sqlPRHasOrderableLine+` AND `+sqlPRNotUsedByWO+`) AS has_remaining,
-       pr.memo_pd_id, (SELECT mp.memo_pd_no FROM memo_pd mp WHERE mp.id = pr.memo_pd_id) AS memo_pd_no
+       pr.memo_pd_id, (SELECT mp.memo_pd_no FROM memo_pd mp WHERE mp.id = pr.memo_pd_id) AS memo_pd_no,
+       COALESCE((SELECT jsonb_agg(w.wo_no ORDER BY w.wo_no) FROM work_order w
+                  WHERE w.pr_id = pr.id AND w.status NOT IN ('CANCELLED','REJECTED')), '[]'::jsonb) AS linked_wos
 FROM purchase_request pr
 LEFT JOIN users u1 ON u1.id = pr.requested_by
 LEFT JOIN users au ON au.id = pr.approver_id
@@ -260,11 +263,15 @@ LIMIT $2 OFFSET $3`,
 	items := make([]PRListItem, 0)
 	for rows.Next() {
 		var item PRListItem
-		var linkedJSON []byte
+		var linkedJSON, linkedWOJSON []byte
 		rows.Scan(&item.ID, &item.PRNo, &item.Status, &item.RequestedBy, &item.ApproverID, &item.ApproverName, &item.RejectReason,
 			&item.LocationText, &item.ProjectCode, &item.DeptCode, &item.Remarks, &item.PRDate, &item.PRType, &item.OrderType, &item.JobCode,
 			&item.JobName, &item.ProjectName, &item.DeptName, &item.MemoID, &item.MemoNo, &item.RequiredDate, &item.CreatedAt,
-			&item.PoConversionStatus, &item.HasActivePOLink, &linkedJSON, &item.HasRemaining, &item.MemoPDID, &item.MemoPDNo)
+			&item.PoConversionStatus, &item.HasActivePOLink, &linkedJSON, &item.HasRemaining, &item.MemoPDID, &item.MemoPDNo, &linkedWOJSON)
+		item.LinkedWOs = []string{}
+		if len(linkedWOJSON) > 0 {
+			_ = json.Unmarshal(linkedWOJSON, &item.LinkedWOs)
+		}
 		item.LinkedPOs = []LinkedPO{}
 		if len(linkedJSON) > 0 {
 			_ = json.Unmarshal(linkedJSON, &item.LinkedPOs)
@@ -376,6 +383,7 @@ func (h *PRApprovalHandler) GetDetail(c *fiber.Ctx) error {
 		MemoNo             *string                   `json:"memo_no,omitempty"` // resolved from memo_id via the memo table (memo id PK, single-row join)
 		PoConversionStatus string                    `json:"po_conversion_status"`
 		LinkedPOs          []LinkedPO                `json:"linked_pos"`
+		LinkedWOs          []string                  `json:"linked_wos"`
 		Lines              []PRLineItem              `json:"lines"`
 		Attachments        models.PRAttachments      `json:"attachments"`
 		RequesterSignature *models.UserSignatureInfo `json:"requester_signature"`
@@ -452,6 +460,11 @@ func (h *PRApprovalHandler) GetDetail(c *fiber.Ctx) error {
 		return fiber.NewError(fiber.StatusInternalServerError, "failed to fetch linked POs: "+err.Error())
 	}
 	pr.LinkedPOs = linkedPOs
+	linkedWOs, err := fetchLinkedWOs(context.Background(), h.db, id)
+	if err != nil {
+		return fiber.NewError(fiber.StatusInternalServerError, "failed to fetch linked WOs: "+err.Error())
+	}
+	pr.LinkedWOs = linkedWOs
 
 	// ── Lines ────────────────────────────────────────────────────────────────
 	lineRows, err := h.db.Query(context.Background(), `

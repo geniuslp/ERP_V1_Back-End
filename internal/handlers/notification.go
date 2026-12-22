@@ -2,8 +2,11 @@ package handlers
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"log"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -307,4 +310,206 @@ func (h *NotificationHandler) WS() fiber.Handler {
 			_ = c.SetReadDeadline(time.Now().Add(idle))
 		}
 	})
+}
+
+// Admin page "ตรวจสอบการแจ้งเตือนมือถือ" (MENU_ADMIN_PUSH_DEVICES): who has a Web Push subscription, and a test
+// push per user. A device reports back through the public ack route with a one-time random token; the tokens are
+// kept in memory only (a test is looked at within a minute or so).
+
+const pushAckTTL = 10 * time.Minute
+
+type pushAck struct {
+	created time.Time
+	ackedAt *time.Time
+}
+
+var (
+	pushAckMu sync.Mutex
+	pushAcks  = map[string]*pushAck{}
+)
+
+func newPushAckToken() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	token := hex.EncodeToString(b)
+	pushAckMu.Lock()
+	defer pushAckMu.Unlock()
+	for k, v := range pushAcks {
+		if time.Since(v.created) > pushAckTTL {
+			delete(pushAcks, k)
+		}
+	}
+	pushAcks[token] = &pushAck{created: time.Now()}
+	return token, nil
+}
+
+type pushDevice struct {
+	ID          int64     `json:"id"`
+	UserAgent   string    `json:"user_agent"`
+	PushService string    `json:"push_service"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+type pushUser struct {
+	UserID   int64        `json:"user_id"`
+	Username string       `json:"username"`
+	FullName string       `json:"full_name"`
+	DeptCode string       `json:"dept_code"`
+	Devices  []pushDevice `json:"devices"`
+}
+
+// PushAdminList godoc
+// @Summary      Active users and the devices they subscribed for push notifications
+// @Description  Every active user is listed (devices = [] when not subscribed). Keys and the full endpoint are never returned.
+// @Tags         Notifications
+// @Security     BearerAuth
+// @Router       /admin/push-devices [get]
+func (h *NotificationHandler) PushAdminList(c *fiber.Ctx) error {
+	failed := fiber.NewError(fiber.StatusInternalServerError, "ไม่สามารถโหลดข้อมูลอุปกรณ์ได้ กรุณาลองใหม่อีกครั้ง")
+	rows, err := h.db.Query(context.Background(), `
+		SELECT u.id, u.username, COALESCE(u.full_name,''), COALESCE(u.dept_code,''),
+		       ps.id, COALESCE(ps.user_agent,''), split_part(ps.endpoint, '/', 3), ps.created_at
+		FROM users u
+		LEFT JOIN push_subscription ps ON ps.user_id = u.id
+		WHERE u.is_active = true
+		ORDER BY COALESCE(u.full_name,''), u.id, ps.created_at DESC`)
+	if err != nil {
+		log.Printf("push admin list: %v", err)
+		return failed
+	}
+	defer rows.Close()
+	users := []*pushUser{}
+	for rows.Next() {
+		var u pushUser
+		var subID *int64
+		var ua string
+		var service *string
+		var created *time.Time
+		if err := rows.Scan(&u.UserID, &u.Username, &u.FullName, &u.DeptCode, &subID, &ua, &service, &created); err != nil {
+			log.Printf("push admin scan: %v", err)
+			return failed
+		}
+		if n := len(users); n == 0 || users[n-1].UserID != u.UserID {
+			u.Devices = []pushDevice{}
+			users = append(users, &u)
+		}
+		if subID != nil {
+			last := users[len(users)-1]
+			d := pushDevice{ID: *subID, UserAgent: ua}
+			if service != nil {
+				d.PushService = *service
+			}
+			if created != nil {
+				d.CreatedAt = *created
+			}
+			last.Devices = append(last.Devices, d)
+		}
+	}
+	if rows.Err() != nil {
+		return failed
+	}
+	return c.JSON(fiber.Map{"success": true, "enabled": h.pusher != nil, "data": users})
+}
+
+// PushAdminTest godoc
+// @Summary      Send a test push notification to every device of one user
+// @Description  Body {"api_base": "https://host/erp/api/v1"} = where the device should report back. Returns one result per device with a token for GET /admin/push-devices/acks.
+// @Tags         Notifications
+// @Security     BearerAuth
+// @Router       /admin/push-devices/{userId}/test [post]
+func (h *NotificationHandler) PushAdminTest(c *fiber.Ctx) error {
+	if h.pusher == nil {
+		return fiber.NewError(fiber.StatusServiceUnavailable, "ระบบยังไม่เปิดใช้การแจ้งเตือนบนมือถือ")
+	}
+	userID, err := strconv.ParseInt(c.Params("userId"), 10, 64)
+	if err != nil {
+		return fiber.NewError(fiber.StatusBadRequest, "รหัสผู้ใช้ไม่ถูกต้อง")
+	}
+	var req struct {
+		APIBase string `json:"api_base"`
+	}
+	if err := c.BodyParser(&req); err != nil ||
+		!(strings.HasPrefix(req.APIBase, "https://") || strings.HasPrefix(req.APIBase, "http://")) {
+		return fiber.NewError(fiber.StatusBadRequest, "ข้อมูลไม่ถูกต้อง")
+	}
+	base := strings.TrimRight(req.APIBase, "/")
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	failed := fiber.NewError(fiber.StatusInternalServerError, "ส่งทดสอบไม่สำเร็จ กรุณาลองใหม่อีกครั้ง")
+	rows, err := h.db.Query(ctx, `
+		SELECT ps.id, ps.endpoint, ps.p256dh, ps.auth
+		FROM push_subscription ps JOIN users u ON u.id = ps.user_id AND u.is_active = true
+		WHERE ps.user_id = $1 ORDER BY ps.created_at DESC`, userID)
+	if err != nil {
+		log.Printf("push test load: %v", err)
+		return failed
+	}
+	targets := []notify.ProbeTarget{}
+	for rows.Next() {
+		var t notify.ProbeTarget
+		if err := rows.Scan(&t.SubID, &t.Endpoint, &t.P256dh, &t.Auth); err != nil {
+			rows.Close()
+			return failed
+		}
+		targets = append(targets, t)
+	}
+	rows.Close()
+	if len(targets) == 0 {
+		return fiber.NewError(fiber.StatusBadRequest, "ผู้ใช้นี้ยังไม่มีอุปกรณ์ที่เปิดรับแจ้งเตือน")
+	}
+
+	body := "ส่งเมื่อ " + time.Now().Format("15:04:05") + " — ถ้าเห็นข้อความนี้ แปลว่าเครื่องรับแจ้งเตือนได้"
+	results := make([]notify.ProbeResult, len(targets))
+	var wg sync.WaitGroup
+	for i := range targets {
+		token, err := newPushAckToken()
+		if err != nil {
+			return failed
+		}
+		targets[i].Token = token
+		targets[i].AckURL = base + "/push-ack/" + token
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			results[i] = h.pusher.Probe(ctx, targets[i], "ทดสอบการแจ้งเตือน ERP", body)
+		}(i)
+	}
+	wg.Wait()
+	return c.JSON(fiber.Map{"success": true, "data": results})
+}
+
+// PushAdminAcks godoc
+// @Summary      Which test notifications the devices have confirmed receiving
+// @Description  ?tokens=a,b,c (from the test call). Returns {token: acknowledged time} for the confirmed ones.
+// @Tags         Notifications
+// @Security     BearerAuth
+// @Router       /admin/push-devices/acks [get]
+func (h *NotificationHandler) PushAdminAcks(c *fiber.Ctx) error {
+	out := map[string]time.Time{}
+	pushAckMu.Lock()
+	defer pushAckMu.Unlock()
+	for _, t := range strings.Split(c.Query("tokens"), ",") {
+		if a, ok := pushAcks[t]; ok && a.ackedAt != nil {
+			out[t] = *a.ackedAt
+		}
+	}
+	return c.JSON(fiber.Map{"success": true, "data": out})
+}
+
+// PushAck godoc
+// @Summary      A device confirms that a test notification arrived
+// @Description  Public (called by the service worker, which has no login token). Only a known, unexpired one-time token has any effect.
+// @Tags         Notifications
+// @Router       /push-ack/{token} [post]
+func (h *NotificationHandler) PushAck(c *fiber.Ctx) error {
+	pushAckMu.Lock()
+	defer pushAckMu.Unlock()
+	if a, ok := pushAcks[c.Params("token")]; ok && a.ackedAt == nil && time.Since(a.created) <= pushAckTTL {
+		now := time.Now()
+		a.ackedAt = &now
+	}
+	return c.SendStatus(fiber.StatusNoContent)
 }

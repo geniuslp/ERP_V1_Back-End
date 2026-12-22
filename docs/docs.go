@@ -23,6 +23,51 @@ const docTemplate = `{
     "host": "{{.Host}}",
     "basePath": "{{.BasePath}}",
     "paths": {
+        "/admin/push-devices": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Every active user is listed (devices = [] when not subscribed). Keys and the full endpoint are never returned.",
+                "tags": [
+                    "Notifications"
+                ],
+                "summary": "Active users and the devices they subscribed for push notifications",
+                "responses": {}
+            }
+        },
+        "/admin/push-devices/acks": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "?tokens=a,b,c (from the test call). Returns {token: acknowledged time} for the confirmed ones.",
+                "tags": [
+                    "Notifications"
+                ],
+                "summary": "Which test notifications the devices have confirmed receiving",
+                "responses": {}
+            }
+        },
+        "/admin/push-devices/{userId}/test": {
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Body {\"api_base\": \"https://host/erp/api/v1\"} = where the device should report back. Returns one result per device with a token for GET /admin/push-devices/acks.",
+                "tags": [
+                    "Notifications"
+                ],
+                "summary": "Send a test push notification to every device of one user",
+                "responses": {}
+            }
+        },
         "/approval-config": {
             "get": {
                 "produces": [
@@ -7131,6 +7176,34 @@ const docTemplate = `{
                 }
             }
         },
+        "/master/materials/check-codes": {
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Used by the material import preview before anything is saved: POST /master/materials/bulk is an upsert, so a code that already exists would be silently overwritten. Body items[] = the file rows (mat_code + its group / subgroup / name / spec / brand / unit codes). Returns data = existing rows for those mat_codes, and similar = existing materials that differ from a file row in exactly one of subgroup / name / spec / brand / unit (diff says which), tagged with for_code. At most 5000 items per call.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Master"
+                ],
+                "summary": "Which of these materials already exist, or exist with another unit",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/fiber.Map"
+                        }
+                    }
+                }
+            }
+        },
         "/master/materials/export": {
             "get": {
                 "security": [
@@ -13557,6 +13630,16 @@ const docTemplate = `{
                         }
                     }
                 }
+            }
+        },
+        "/push-ack/{token}": {
+            "post": {
+                "description": "Public (called by the service worker, which has no login token). Only a known, unexpired one-time token has any effect.",
+                "tags": [
+                    "Notifications"
+                ],
+                "summary": "A device confirms that a test notification arrived",
+                "responses": {}
             }
         },
         "/requisition": {
