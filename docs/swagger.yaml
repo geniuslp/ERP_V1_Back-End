@@ -11081,6 +11081,32 @@ paths:
       summary: Reject a petty cash requisition (PENDING_APPROVAL → REJECTED)
       tags:
       - Petty Cash
+  /petty-cash/{id}/reopen:
+    post:
+      consumes:
+      - application/json
+      description: 'Creator only, body {"reason": "..."} required. 409 when the document
+        is paid / billed, on a cover sheet, or the goods it received into stock were
+        already used. The stock receipt is reversed; the document must be submitted
+        and approved again.'
+      parameters:
+      - description: Petty cash requisition ID
+        in: path
+        name: id
+        required: true
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/fiber.Map'
+      security:
+      - BearerAuth: []
+      summary: Reopen an approved petty cash requisition for editing (APPROVED → DRAFT)
+      tags:
+      - Petty Cash
   /petty-cash/{id}/submit:
     post:
       consumes:

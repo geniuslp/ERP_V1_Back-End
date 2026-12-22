@@ -1691,7 +1691,7 @@ func queryProjectCostTransactions(ctx context.Context, db queryRower, projectCod
 			JOIN stock_item si ON si.id = st.item_id
 			JOIN petty_cash_requisition pcr ON pcr.id = st.ref_doc_id AND pcr.project_code = $1
 			LEFT JOIN material_code mc ON mc.mat_code = si.mat_code
-			WHERE st.ref_doc_type = 'PETTY_CASH' AND st.txn_type = 'IN'
+			WHERE st.ref_doc_type = 'PETTY_CASH' AND st.txn_type = 'IN' AND st.reversed_at IS NULL
 			UNION ALL
 			SELECT -x.id, p.mat_code, COALESCE(mc.cost_subgroup_id, 0),
 			       x.qty, COALESCE(p.last_unit_cost, 0), NULL::text, x.created_at, x.created_at::date, x.created_by,

@@ -293,6 +293,7 @@ func Register(app *fiber.App, db *pgxpool.Pool, cfg *config.Config) {
 	pc.Post("/:id/approve", pettyCashH.Approve)
 	pc.Post("/:id/reject", pettyCashH.Reject)
 	pc.Post("/:id/cancel", pettyCashH.Cancel)
+	pc.Post("/:id/reopen", pettyCashH.Reopen)
 
 	// GRN
 	grn := api.Group("/grn")

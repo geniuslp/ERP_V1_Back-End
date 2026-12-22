@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"errors"
+	"log"
 	"strconv"
 	"strings"
 
@@ -159,6 +160,103 @@ func (h *PettyCashHandler) approvalDecide(c *fiber.Ctx, action string) error {
 	})
 }
 
+// reopenPettyCash turns an APPROVED petty cash document back into a DRAFT so its creator can edit it and send it
+// for approval again. Refused once money is involved (paid, a saved AP bill, or on a cover sheet) or when goods it
+// received into stock have been used. Undoes the stock receipt of the approval; approving again receives it anew.
+func reopenPettyCash(ctx context.Context, tx pgx.Tx, id, userID int64, reason string) error {
+	var status, pcNo string
+	var requestedBy int64
+	if err := tx.QueryRow(ctx,
+		`SELECT status, pc_no, requested_by FROM petty_cash_requisition WHERE id=$1 FOR UPDATE`, id,
+	).Scan(&status, &pcNo, &requestedBy); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fiber.NewError(fiber.StatusNotFound, "ไม่พบเอกสาร")
+		}
+		return err
+	}
+	if userID != requestedBy {
+		return fiber.NewError(fiber.StatusForbidden, "เปิดแก้ไขได้เฉพาะผู้สร้างเอกสารเท่านั้น")
+	}
+	if status != "APPROVED" {
+		return fiber.NewError(fiber.StatusBadRequest, "เปิดแก้ไขได้เฉพาะเอกสารที่อนุมัติแล้ว")
+	}
+	var paid, billed, covered bool
+	if err := tx.QueryRow(ctx, `
+		SELECT COALESCE((SELECT SUM(amount_paid) FROM payment_log WHERE doc_type='PC' AND doc_id=$1), 0) > 0,
+		       EXISTS (SELECT 1 FROM wo_contractor_log lg JOIN wo_contractor_log_bill b ON b.log_id = lg.id
+		               WHERE lg.pc_id = $1 AND b.status = 'SAVED'),
+		       EXISTS (SELECT 1 FROM petty_cash_cover_doc WHERE pc_id = $1)`, id,
+	).Scan(&paid, &billed, &covered); err != nil {
+		return err
+	}
+	switch {
+	case paid || billed:
+		return fiber.NewError(fiber.StatusConflict, "เอกสารนี้มีการจ่ายเงินหรือวางบิลแล้ว จึงแก้ไขไม่ได้")
+	case covered:
+		return fiber.NewError(fiber.StatusConflict, "เอกสารนี้อยู่ในใบปะหน้าตั้งเบิกคืนแล้ว จึงแก้ไขไม่ได้")
+	}
+	if err := reversePCStockIn(ctx, tx, id, pcNo, userID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE petty_cash_requisition SET status='DRAFT', approver_remarks=NULL, updated_at=NOW(), updated_by=$2
+		WHERE id=$1`, id, userID); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `
+		INSERT INTO petty_cash_status_log (pc_id, from_status, to_status, changed_by, remarks)
+		VALUES ($1, 'APPROVED', 'DRAFT', $2, $3)`, id, userID, "เปิดแก้ไขหลังอนุมัติ: "+reason)
+	return err
+}
+
+// Reopen godoc
+// @Summary      Reopen an approved petty cash requisition for editing (APPROVED → DRAFT)
+// @Description  Creator only, body {"reason": "..."} required. 409 when the document is paid / billed, on a cover sheet, or the goods it received into stock were already used. The stock receipt is reversed; the document must be submitted and approved again.
+// @Tags         Petty Cash
+// @Security     BearerAuth
+// @Accept       json
+// @Produce      json
+// @Param        id  path  int  true  "Petty cash requisition ID"
+// @Success      200  {object}  fiber.Map
+// @Router       /petty-cash/{id}/reopen [post]
+func (h *PettyCashHandler) Reopen(c *fiber.Ctx) error {
+	id, err := c.ParamsInt("id")
+	if err != nil {
+		return fiber.NewError(fiber.StatusBadRequest, "รหัสเอกสารไม่ถูกต้อง")
+	}
+	claims := middleware.GetClaims(c)
+	if claims == nil {
+		return fiber.NewError(fiber.StatusUnauthorized, "กรุณาเข้าสู่ระบบ")
+	}
+	var req struct {
+		Reason string `json:"reason"`
+	}
+	_ = c.BodyParser(&req)
+	reason := strings.TrimSpace(req.Reason)
+	if reason == "" {
+		return fiber.NewError(fiber.StatusBadRequest, "กรุณาระบุเหตุผลที่ขอแก้ไข")
+	}
+	ctx := context.Background()
+	failed := fiber.NewError(fiber.StatusInternalServerError, "ไม่สามารถเปิดแก้ไขเอกสารได้ กรุณาลองใหม่อีกครั้ง")
+	tx, err := h.db.Begin(ctx)
+	if err != nil {
+		return failed
+	}
+	defer tx.Rollback(ctx)
+	if err := reopenPettyCash(ctx, tx, int64(id), claims.UserID, reason); err != nil {
+		var fe *fiber.Error
+		if errors.As(err, &fe) {
+			return fe
+		}
+		log.Printf("petty cash reopen %d: %v", id, err)
+		return failed
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return failed
+	}
+	return c.JSON(fiber.Map{"success": true, "data": fiber.Map{"id": id, "status": "DRAFT"}})
+}
+
 // PendingApproval godoc
 // @Summary      Petty cash documents waiting for the current user's approval
 // @Description  status = PENDING_APPROVAL with a PENDING approval_request assigned to the caller. Paginated; search matches pc_no. vendor_names is the distinct supplier names on the lines, comma-joined. submitted_at = latest SUBMIT approval_log, else latest PENDING_APPROVAL status-log entry, else the approval_request creation time.
@@ -212,7 +310,7 @@ func (h *PettyCashHandler) PendingApproval(c *fiber.Ctx) error {
 		       pc.dept_code, pc.dept_name, u.full_name, pc.payee_name, lv.vendors,
 		       pc.net_amount,
 		       COALESCE(sl.action_at, ssl.changed_at, ar.created_at) AS submitted_at,
-		       ar.id, ar.step_no
+		       ar.id, ar.step_no, `+pcRevisionSQL+`
 		`+baseFrom+`
 		LEFT JOIN users u ON u.id = pc.requested_by
 		LEFT JOIN LATERAL (
@@ -258,13 +356,14 @@ func (h *PettyCashHandler) PendingApproval(c *fiber.Ctx) error {
 		SubmittedAt       any      `json:"submitted_at"`
 		ApprovalRequestID int64    `json:"approval_request_id"`
 		StepNo            int      `json:"step_no"`
+		RevisionRound     int      `json:"revision_round"`
 	}
 	items := []item{}
 	for rows.Next() {
 		var it item
 		if err := rows.Scan(&it.ID, &it.PCNo, &it.PCDate, &it.ProjectCode, &it.ProjectName,
 			&it.DeptCode, &it.DeptName, &it.RequestedByName, &it.PayeeName, &it.VendorNames,
-			&it.NetAmount, &it.SubmittedAt, &it.ApprovalRequestID, &it.StepNo); err != nil {
+			&it.NetAmount, &it.SubmittedAt, &it.ApprovalRequestID, &it.StepNo, &it.RevisionRound); err != nil {
 			return fiber.NewError(fiber.StatusInternalServerError, "ไม่สามารถอ่านรายการรออนุมัติได้")
 		}
 		items = append(items, it)

@@ -11235,6 +11235,43 @@
                 }
             }
         },
+        "/petty-cash/{id}/reopen": {
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Creator only, body {\"reason\": \"...\"} required. 409 when the document is paid / billed, on a cover sheet, or the goods it received into stock were already used. The stock receipt is reversed; the document must be submitted and approved again.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Petty Cash"
+                ],
+                "summary": "Reopen an approved petty cash requisition for editing (APPROVED → DRAFT)",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "Petty cash requisition ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/fiber.Map"
+                        }
+                    }
+                }
+            }
+        },
         "/petty-cash/{id}/submit": {
             "post": {
                 "security": [

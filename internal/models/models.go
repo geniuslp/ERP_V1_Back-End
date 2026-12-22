@@ -2095,6 +2095,7 @@ type PettyCashRequisition struct {
 	DeptName        *string `json:"dept_name,omitempty" db:"dept_name"`
 	RefDocNo        *string `json:"ref_doc_no,omitempty" db:"ref_doc_no"`
 	ApproverRemarks *string `json:"approver_remarks,omitempty" db:"approver_remarks"`
+	RevisionRound   int     `json:"revision_round"` // "#R": times reopened after approval
 
 	// populated via JOIN/aggregate (ไม่ได้เก็บใน table)
 	ProjectCodes    []string        `json:"project_codes,omitempty"`

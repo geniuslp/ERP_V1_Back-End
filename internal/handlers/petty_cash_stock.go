@@ -222,3 +222,91 @@ func pcReceiveToGeneralStock(ctx context.Context, tx pgx.Tx, pcID int64, project
 	}
 	return nil
 }
+
+// reversePCStockIn takes back what approving the document put into stock (see postPCStockIn). General stock: an
+// ADJUST_MINUS per item for the net quantity still counted against this document. Project receipt pool: qty_received
+// goes down and the document's RECEIVE rows are removed (they point at lines an edit replaces). 409 when the goods
+// are no longer there.
+func reversePCStockIn(ctx context.Context, tx pgx.Tx, pcID int64, pcNo string, userID int64) error {
+	used := fiber.NewError(fiber.StatusConflict, "ของที่รับเข้าคลังจากเอกสารนี้ถูกเบิกใช้ไปแล้ว จึงแก้ไขไม่ได้")
+	type move struct {
+		id  int64
+		qty float64
+	}
+	load := func(sql string, args ...any) ([]move, error) {
+		rows, err := tx.Query(ctx, sql, args...)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		out := []move{}
+		for rows.Next() {
+			var m move
+			if err := rows.Scan(&m.id, &m.qty); err != nil {
+				return nil, err
+			}
+			out = append(out, m)
+		}
+		return out, rows.Err()
+	}
+
+	items, err := load(`
+		SELECT item_id, SUM(qty)::float8 FROM stock_transaction
+		WHERE ref_doc_type = $1 AND ref_doc_id = $2 AND txn_type = 'IN' AND reversed_at IS NULL
+		GROUP BY item_id ORDER BY item_id`, pcStockRefType, pcID)
+	if err != nil {
+		return err
+	}
+	for _, m := range items {
+		if m.qty <= 0 {
+			continue
+		}
+		var before float64
+		if err := tx.QueryRow(ctx, `SELECT qty::float8 FROM stock_item WHERE id = $1 FOR UPDATE`, m.id).Scan(&before); err != nil {
+			return err
+		}
+		if before < m.qty-0.000001 {
+			return used
+		}
+		if _, err := tx.Exec(ctx, `UPDATE stock_item SET qty = qty - $1, updated_at = NOW() WHERE id = $2`, m.qty, m.id); err != nil {
+			return err
+		}
+		txnNo, err := generateTxnNo(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO stock_transaction (txn_no, txn_type, item_id, qty, qty_before, qty_after, ref_doc_type, ref_doc_id, remarks, txn_date, created_by)
+			VALUES ($1, 'ADJUST_MINUS', $2, $3, $4, $5, $6, $7, $8, CURRENT_DATE, $9)`,
+			txnNo, m.id, m.qty, before, before-m.qty, pcStockRefType, pcID, "ยกเลิกรับเข้า เปิดแก้ไขใบเงินสดย่อย "+pcNo, userID,
+		); err != nil {
+			return err
+		}
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE stock_transaction SET reversed_at = NOW()
+		WHERE ref_doc_type = $1 AND ref_doc_id = $2 AND txn_type = 'IN' AND reversed_at IS NULL`, pcStockRefType, pcID); err != nil {
+		return err
+	}
+
+	pools, err := load(`
+		SELECT receipt_pool_id, SUM(qty)::float8 FROM ic_project_receipt_pool_transaction
+		WHERE pc_id = $1 AND txn_type = 'RECEIVE' GROUP BY receipt_pool_id ORDER BY receipt_pool_id`, pcID)
+	if err != nil {
+		return err
+	}
+	for _, m := range pools {
+		tag, err := tx.Exec(ctx, `
+			UPDATE ic_project_receipt_pool SET qty_received = qty_received - $1, updated_at = NOW()
+			WHERE id = $2 AND qty_received - qty_issued >= $1`, m.qty, m.id)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return used
+		}
+	}
+	_, err = tx.Exec(ctx, `DELETE FROM ic_project_receipt_pool_transaction WHERE pc_id = $1 AND txn_type = 'RECEIVE'`, pcID)
+	return err
+}

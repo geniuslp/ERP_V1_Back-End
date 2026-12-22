@@ -505,6 +505,10 @@ func insertPCLines(ctx context.Context, tx pgx.Tx, pcID int64, lines []pcLine) e
 	return nil
 }
 
+// pcRevisionSQL is the "#R" of a document (alias pc): how many times it was reopened after approval. APPROVED -> DRAFT
+// is only written by Reopen.
+const pcRevisionSQL = `(SELECT COUNT(*) FROM petty_cash_status_log rl WHERE rl.pc_id = pc.id AND rl.from_status = 'APPROVED' AND rl.to_status = 'DRAFT') AS revision_round`
+
 func (h *PettyCashHandler) getByID(ctx context.Context, id int64) (*models.PettyCashRequisition, error) {
 	var pc models.PettyCashRequisition
 	err := h.db.QueryRow(ctx, `
@@ -517,7 +521,8 @@ func (h *PettyCashHandler) getByID(ctx context.Context, id int64) (*models.Petty
 		       pc.order_type, pc.dept_code, pc.dept_name, pc.ref_doc_no, pc.approver_remarks,
 		       u.full_name AS requested_by_name, u.username AS requested_by_username, au.full_name AS approver_name, au.username AS approver_username,
 		       (SELECT MAX(al.action_at) FROM approval_log al
-		         WHERE al.doc_type = 'PETTY_CASH' AND al.doc_id = pc.id AND al.action = 'APPROVE') AS approved_at
+		         WHERE al.doc_type = 'PETTY_CASH' AND al.doc_id = pc.id AND al.action = 'APPROVE') AS approved_at,
+		       `+pcRevisionSQL+`
 		FROM petty_cash_requisition pc
 		LEFT JOIN users u ON u.id = pc.requested_by
 		LEFT JOIN users au ON au.id = pc.approver_id
@@ -530,7 +535,7 @@ func (h *PettyCashHandler) getByID(ctx context.Context, id int64) (*models.Petty
 		&pc.CreatedAt, &pc.UpdatedAt, &pc.CreatedBy, &pc.UpdatedBy,
 		&pc.DocType, &pc.BranchCode, &pc.PayeeEmpCode, &pc.PayeeName, &pc.ProjectCode, &pc.ProjectName,
 		&pc.OrderType, &pc.DeptCode, &pc.DeptName, &pc.RefDocNo, &pc.ApproverRemarks,
-		&pc.RequestedByName, &pc.RequestedByUsername, &pc.ApproverName, &pc.ApproverUsername, &pc.ApprovedAt,
+		&pc.RequestedByName, &pc.RequestedByUsername, &pc.ApproverName, &pc.ApproverUsername, &pc.ApprovedAt, &pc.RevisionRound,
 	)
 	if err != nil {
 		return nil, err
@@ -713,7 +718,7 @@ func (h *PettyCashHandler) List(c *fiber.Ctx) error {
 		       agg.supplier_names, COALESCE(agg.supplier_count, 0),
 		       COALESCE(agg.wht, 0), COALESCE(agg.amount, 0),
 		       COALESCE(agg.amount, 0) + COALESCE(agg.vat, 0) - COALESCE(agg.wht, 0) AS net_value,
-		       `+pcPaidSQL+`, `+pcPaymentStatusSQL+`
+		       `+pcPaidSQL+`, `+pcPaymentStatusSQL+`, `+pcRevisionSQL+`
 		FROM petty_cash_requisition pc
 		LEFT JOIN users u ON u.id = pc.requested_by
 		LEFT JOIN users au ON au.id = pc.approver_id
@@ -760,7 +765,7 @@ func (h *PettyCashHandler) List(c *fiber.Ctx) error {
 			&pc.ProjectCodes,
 			&pc.ProjectDisplayCode, &pc.ProjectDisplayName, &pc.ProjectCount,
 			&pc.SupplierNames, &pc.SupplierCount, &pc.WhtTotal, &pc.Amount, &pc.NetValue,
-			&pc.PaidAmount, &pc.PaymentStatus,
+			&pc.PaidAmount, &pc.PaymentStatus, &pc.RevisionRound,
 		); err != nil {
 			return err
 		}
@@ -1244,6 +1249,11 @@ func (h *PettyCashHandler) Delete(c *fiber.Ctx) error {
 			fmt.Sprintf("cannot delete petty cash requisition with status '%s' — must be DRAFT", currentStatus))
 	}
 
+	// A document that was approved once (then reopened) keeps its history: it can be edited, not removed.
+	if err := requireNeverApprovedPC(ctx, h.db, int64(id), "ลบ"); err != nil {
+		return err
+	}
+
 	tx, err := h.db.Begin(ctx)
 	if err != nil {
 		return err
@@ -1265,6 +1275,20 @@ func (h *PettyCashHandler) Delete(c *fiber.Ctx) error {
 	}
 
 	return c.JSON(fiber.Map{"success": true, "message": "petty cash requisition deleted"})
+}
+
+// requireNeverApprovedPC refuses to delete / cancel a document that has been approved before (see Reopen).
+func requireNeverApprovedPC(ctx context.Context, q icRowQuerier, id int64, verb string) error {
+	var was bool
+	if err := q.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM petty_cash_status_log WHERE pc_id=$1 AND to_status='APPROVED')`, id,
+	).Scan(&was); err != nil {
+		return err
+	}
+	if was {
+		return fiber.NewError(fiber.StatusConflict, "เอกสารนี้เคยอนุมัติแล้ว จึง"+verb+"ไม่ได้ (แก้ไขแล้วส่งอนุมัติใหม่ได้)")
+	}
+	return nil
 }
 
 // Submit godoc
@@ -1598,6 +1622,11 @@ func (h *PettyCashHandler) Cancel(c *fiber.Ctx) error {
 	if currentStatus != "DRAFT" {
 		return fiber.NewError(fiber.StatusBadRequest,
 			fmt.Sprintf("cannot cancel petty cash requisition with status '%s' — must be DRAFT", currentStatus))
+	}
+
+	// A document that was approved once (then reopened) keeps its history: it can be edited, not removed.
+	if err := requireNeverApprovedPC(ctx, h.db, int64(id), "ยกเลิก"); err != nil {
+		return err
 	}
 
 	tx, err := h.db.Begin(ctx)
