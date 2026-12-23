@@ -501,6 +501,13 @@ func (h *POApprovalHandler) Reject(c *fiber.Ctx) error {
 		log.Printf("❌ PO reject update error: %v", err)
 		return err
 	}
+	// close the open request too, so it leaves the approver's pending list
+	if _, err := h.db.Exec(context.Background(),
+		`UPDATE approval_request SET status = 'REJECTED', updated_at = NOW() WHERE doc_type = 'PO' AND doc_id = $1 AND status = 'PENDING'`, id,
+	); err != nil {
+		log.Printf("❌ PO reject approval_request error: %v", err)
+		return err
+	}
 
 	return c.JSON(fiber.Map{"success": true, "message": "PO rejected successfully"})
 }

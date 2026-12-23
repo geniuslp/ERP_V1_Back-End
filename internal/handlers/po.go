@@ -1921,12 +1921,23 @@ func (h *POHandler) Update(c *fiber.Ctx) error {
 	if err := h.db.QueryRow(ctx, `SELECT status, order_type, job_code FROM purchase_order WHERE id=$1`, poID).Scan(&currentStatus, &currentOrderType, &currentJobCode); err != nil {
 		return fiber.NewError(fiber.StatusNotFound, "PO not found")
 	}
-	if currentStatus != "DRAFT" && currentStatus != "PENDING_APPROVAL" {
-		detail := fmt.Sprintf("PO must be DRAFT or PENDING_APPROVAL to use this endpoint (current status: %s)", currentStatus)
+	if currentStatus != "DRAFT" && currentStatus != "PENDING_APPROVAL" && currentStatus != "REJECTED" {
+		detail := fmt.Sprintf("PO must be DRAFT, PENDING_APPROVAL or REJECTED to use this endpoint (current status: %s)", currentStatus)
 		if currentStatus == "APPROVED" {
 			detail += " — use PUT /po/{id}/edit-approved instead"
 		}
 		return fiber.NewError(fiber.StatusBadRequest, detail)
+	}
+	// a PO that was approved before (it has edit-approved history) stays on the #R path even after a rejection:
+	// it must never fall back to DRAFT, where it could be deleted
+	if currentStatus == "REJECTED" {
+		var wasApproved bool
+		if err := h.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM po_edit_log WHERE po_id=$1)`, poID).Scan(&wasApproved); err != nil {
+			return err
+		}
+		if wasApproved {
+			return fiber.NewError(fiber.StatusBadRequest, "ใบสั่งซื้อนี้เคยอนุมัติแล้ว ให้แก้ไขผ่านการแก้ไขหลังอนุมัติ (ต้องระบุเหตุผล)")
+		}
 	}
 
 	// Default to the PO's current status, not a hardcoded "DRAFT" — otherwise editing a
@@ -1937,6 +1948,9 @@ func (h *POHandler) Update(c *fiber.Ctx) error {
 	newStatus := req.Status
 	if newStatus == "" {
 		newStatus = currentStatus
+		if currentStatus == "REJECTED" {
+			newStatus = "DRAFT" // saving a rejected PO without submitting turns it back into a draft
+		}
 	}
 	if newStatus != "DRAFT" && newStatus != "PENDING_APPROVAL" {
 		return fiber.NewError(fiber.StatusBadRequest, "status must be DRAFT or PENDING_APPROVAL")
@@ -2176,6 +2190,12 @@ func (h *POHandler) Update(c *fiber.Ctx) error {
 		var poNo string
 		if err := tx.QueryRow(ctx, `SELECT po_no FROM purchase_order WHERE id=$1`, poID).Scan(&poNo); err != nil {
 			return err
+		}
+		// a PO rejected before this fix can still hold its old PENDING request; never leave two open
+		if _, err := tx.Exec(ctx,
+			`UPDATE approval_request SET status='CANCELLED', updated_at=NOW() WHERE doc_type='PO' AND doc_id=$1 AND status='PENDING'`, poID,
+		); err != nil {
+			return fiber.NewError(fiber.StatusInternalServerError, "ไม่สามารถสร้างคำขออนุมัติได้ กรุณาลองใหม่อีกครั้ง")
 		}
 		var id int64
 		if err := tx.QueryRow(ctx, `
@@ -2498,7 +2518,14 @@ func (h *POHandler) EditApprovedPO(c *fiber.Ctx) error {
 		}
 	}
 
-	if currentStatus != "APPROVED" && currentStatus != "PENDING_REAPPROVAL" {
+	// REJECTED is allowed only for a PO that had been approved before (rejected while waiting for re-approval)
+	rejectedAfterApproval := false
+	if currentStatus == "REJECTED" {
+		if err := h.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM po_edit_log WHERE po_id=$1)`, poID).Scan(&rejectedAfterApproval); err != nil {
+			return err
+		}
+	}
+	if currentStatus != "APPROVED" && currentStatus != "PENDING_REAPPROVAL" && !rejectedAfterApproval {
 		return fiber.NewError(fiber.StatusBadRequest, fmt.Sprintf("PO must be APPROVED or PENDING_REAPPROVAL to use this endpoint (current status: %s)", currentStatus))
 	}
 	if time.Since(createdAt) >= 365*24*time.Hour {
