@@ -199,17 +199,21 @@ func (h *FinanceHandler) ListPayableDocs(c *fiber.Ctx) error {
 				// WO tab: free text against the project code / name (or the typed project name).
 				where = append(where, fmt.Sprintf(`(d.project_code ILIKE $%d OR d.project_name_text ILIKE $%d OR EXISTS (SELECT 1 FROM project pj3
 					WHERE pj3.project_code = d.project_code AND pj3.project_name ILIKE $%d))`, i, i, i))
+			} else if f.DocType == "PO" {
+				// PO tab: free text against the project code / name.
+				where = append(where, fmt.Sprintf(`(d.project_code ILIKE $%d OR EXISTS (SELECT 1 FROM project pj3
+					WHERE pj3.project_code = d.project_code AND pj3.project_name ILIKE $%d))`, i, i))
 			} else {
 				where = append(where, fmt.Sprintf("d.project_code = $%d", i))
 			}
-			if f.DocType == "WO" {
+			if f.DocType == "WO" || f.DocType == "PO" {
 				args = append(args, "%"+f.ProjectCode+"%")
 			} else {
 				args = append(args, f.ProjectCode)
 			}
 			i++
 		}
-		// WO and PO: ร้านค้า (master name; for WO else its own typed name). WO also: AP Voucher No. of its contractor-log bills.
+		// WO and PO: ร้านค้า (master name; for WO else its own typed name) and AP Voucher No. of the contractor-log bills.
 		if (f.DocType == "WO" || f.DocType == "PO") && f.Supplier != "" {
 			where = append(where, fmt.Sprintf("%s ILIKE $%d", payableSupplierSQL(f.DocType), i))
 			args = append(args, "%"+f.Supplier+"%")
@@ -232,10 +236,14 @@ func (h *FinanceHandler) ListPayableDocs(c *fiber.Ctx) error {
 			args = append(args, f.Branch)
 			i++
 		}
-		if f.DocType == "WO" && f.ApVoucher != "" {
+		if (f.DocType == "WO" || f.DocType == "PO") && f.ApVoucher != "" {
+			logCol := "wo_id"
+			if f.DocType == "PO" {
+				logCol = "po_id"
+			}
 			where = append(where, fmt.Sprintf(`EXISTS (SELECT 1 FROM wo_contractor_log lg
 				JOIN wo_contractor_log_bill b ON b.log_id = lg.id
-				WHERE lg.wo_id = d.id AND b.ap_voucher_no ILIKE $%d)`, i))
+				WHERE lg.%s = d.id AND b.ap_voucher_no ILIKE $%d)`, logCol, i))
 			args = append(args, "%"+f.ApVoucher+"%")
 			i++
 		}
@@ -271,13 +279,17 @@ func (h *FinanceHandler) ListPayableDocs(c *fiber.Ctx) error {
 		receivingStatusSelect = poReceivingStatusSelect
 	}
 
-	// AP Voucher No. is a WO-only concept (contractor-log bills); one WO can have several bills.
+	// AP Voucher No. comes from the contractor-log bills (WO and PO); one document can have several bills.
 	apVoucherSelect := "NULL::text"
-	if f.DocType == "WO" {
+	if f.DocType == "WO" || f.DocType == "PO" {
+		logCol := "wo_id"
+		if f.DocType == "PO" {
+			logCol = "po_id"
+		}
 		apVoucherSelect = `(SELECT string_agg(DISTINCT b.ap_voucher_no, ', ' ORDER BY b.ap_voucher_no)
 		                    FROM wo_contractor_log l
 		                    JOIN wo_contractor_log_bill b ON b.log_id = l.id
-		                    WHERE l.wo_id = d.id AND COALESCE(b.ap_voucher_no, '') <> '')`
+		                    WHERE l.` + logCol + ` = d.id AND COALESCE(b.ap_voucher_no, '') <> '')`
 	}
 
 	// ผู้ขอเบิก is petty-cash only (requested_by → users; subquery so an unknown user keeps the row).
@@ -380,9 +392,10 @@ func (h *FinanceHandler) GetPaymentLog(c *fiber.Ctx) error {
 	rows, err := h.db.Query(ctx, `
 		SELECT pl.id, pl.doc_type, pl.doc_id, pl.doc_no, pl.amount_paid, pl.paid_date,
 		       pl.paid_by, u.full_name AS paid_by_name, pl.remark, pl.reverses_id,
-		       pl.created_at, pl.created_by
+		       pl.created_at, pl.created_by, cp.ap_voucher_no
 		FROM payment_log pl
 		LEFT JOIN users u ON u.id = pl.paid_by
+		LEFT JOIN petty_cash_cover_payment cp ON cp.id = pl.cover_payment_id
 		WHERE pl.doc_type = $1 AND pl.doc_id = $2
 		ORDER BY pl.id ASC`, docType, docID)
 	if err != nil {
@@ -394,7 +407,7 @@ func (h *FinanceHandler) GetPaymentLog(c *fiber.Ctx) error {
 	for rows.Next() {
 		var p models.PaymentLog
 		if err := rows.Scan(&p.Id, &p.DocType, &p.DocID, &p.DocNo, &p.AmountPaid, &p.PaidDate,
-			&p.PaidBy, &p.PaidByName, &p.Remark, &p.ReversesID, &p.CreatedAt, &p.CreatedBy); err != nil {
+			&p.PaidBy, &p.PaidByName, &p.Remark, &p.ReversesID, &p.CreatedAt, &p.CreatedBy, &p.ApVoucherNo); err != nil {
 			return err
 		}
 		items = append(items, p)

@@ -1952,6 +1952,8 @@ type PaymentLog struct {
 	ReversesID *int64    `json:"reverses_id"`
 	CreatedAt  time.Time `json:"created_at"`
 	CreatedBy  int64     `json:"created_by"`
+	// ApVoucherNo is set only on rows created by paying a petty cash cover page (ใบปะหน้า).
+	ApVoucherNo *string `json:"ap_voucher_no"`
 }
 
 type CancelPaymentRequest struct {
@@ -1982,7 +1984,7 @@ type PayableDoc struct {
 	ProjectName    *string `json:"project_name"`
 	// SupplierName: the supplier (ร้านค้า) of a PO / WO; null for petty cash (PC), which has no supplier.
 	SupplierName *string `json:"supplier_name"`
-	// ApVoucherNos: WO list only — distinct AP Voucher No. of the WO's contractor-log bills, comma-joined; null when none.
+	// ApVoucherNos: WO and PO lists — distinct AP Voucher No. of the document's contractor-log bills, comma-joined; null when none.
 	ApVoucherNos *string `json:"ap_voucher_nos"`
 	// RequestedByName: PC list only — full name of the requester (ผู้ขอเบิก); null for PO / WO.
 	RequestedByName *string `json:"requested_by_name"`
@@ -2021,7 +2023,7 @@ type PayableDocProject struct {
 type PayableDocFilter struct {
 	DocType     string `query:"doc_type"` // required: PO | WO | PC
 	ProjectCode string `query:"project_code"`
-	// WO tab search boxes: supplier name (ร้านค้า) and AP Voucher No., both partial match.
+	// WO / PO tab search boxes: supplier name (ร้านค้า) and AP Voucher No., both partial match.
 	Supplier  string `query:"supplier"`
 	ApVoucher string `query:"ap_voucher"`
 	// PC tab search box: requester (ผู้ขอเบิก) full name, partial match.

@@ -245,7 +245,7 @@ var poListSelectSQL = `
 		`
 
 // buildPOListFilters builds the WHERE clause shared by GET /po and GET /po/export: my, status
-// (comma-separated), supplier (name), order_type, date_from/date_to (po.po_date), dept_code and search.
+// (comma-separated), supplier (name), project (code or name), order_type, date_from/date_to (po.po_date), dept_code and search.
 func buildPOListFilters(c *fiber.Ctx) (string, []any, error) {
 	conditions := []string{"po.deleted_at IS NULL"}
 	var args []any
@@ -298,6 +298,11 @@ func buildPOListFilters(c *fiber.Ctx) (string, []any, error) {
 	if v := strings.TrimSpace(c.Query("supplier")); v != "" {
 		args = append(args, "%"+v+"%")
 		conditions = append(conditions, fmt.Sprintf("EXISTS (SELECT 1 FROM supplier sp WHERE sp.id = po.supplier_id AND sp.supplier_name ILIKE $%d)", len(args)))
+	}
+	// project: part of the project code or name, case-insensitive.
+	if v := strings.TrimSpace(c.Query("project")); v != "" {
+		args = append(args, "%"+v+"%")
+		conditions = append(conditions, fmt.Sprintf("EXISTS (SELECT 1 FROM project sj WHERE sj.project_code = po.project_code AND (sj.project_code || ' ' || COALESCE(sj.project_name, '')) ILIKE $%d)", len(args)))
 	}
 	if v := strings.TrimSpace(c.Query("order_type")); v != "" {
 		if err := validateOrderType(v); err != nil {
@@ -359,6 +364,7 @@ func scanPOListRows(rows pgx.Rows) ([]poListRow, error) {
 // @Produce      json
 // @Param        status    query  string  false  "status filter — comma-separated for multiple, e.g. PENDING_APPROVAL,PENDING_REAPPROVAL"
 // @Param        supplier  query  string  false  "part of the supplier (ร้านค้า) name, case-insensitive"
+// @Param        project   query  string  false  "part of the project code or name, case-insensitive"
 // @Param        my        query  bool    false  "when true, only POs created by the current user"
 // @Param        order_type query string  false  "filter: stock | cost | asset_machine | asset_office_equipment | asset_tools"
 // @Param        date_from query  string  false  "po_date >= (YYYY-MM-DD)"
@@ -938,7 +944,11 @@ func (h *POHandler) Get(c *fiber.Ctx) error {
 		&po.VATAmountManual,
 		&approvedAt, &approvedByID, &approvedByName, &approvedBySigPath, &approvedBySigMime,
 		&fallbackApproverName, &fallbackApproverSigPath, &fallbackApproverSigMime); err != nil {
-		return fiber.NewError(fiber.StatusNotFound, "PO not found")
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fiber.NewError(fiber.StatusNotFound, "PO not found")
+		}
+		log.Printf("get PO %s: %v", id, err)
+		return fiber.NewError(fiber.StatusInternalServerError, "ไม่สามารถโหลดใบสั่งซื้อได้")
 	}
 	if requestedByName != nil {
 		po.RequestedByName = *requestedByName

@@ -332,6 +332,9 @@ func (h *WorkOrderHandler) Create(c *fiber.Ctx) error {
 
 	totalAmount, discountAmount, vatAmount, whtAmount, netAmount :=
 		calcWorkOrderLines(req.Lines, useDiscount, useVAT, useWHT)
+	if err := checkWOLinesWithinContract(totalAmount-discountAmount, req.ContractAmount); err != nil {
+		return err
+	}
 
 	var woID int64
 	err = tx.QueryRow(ctx, `
@@ -825,6 +828,15 @@ func calcWorkOrderLines(lines []models.WorkOrderLineInput, useDiscount, useVAT, 
 	return
 }
 
+// checkWOLinesWithinContract: the lines (after discount, before VAT / WHT) may not be worth more than the contract.
+func checkWOLinesWithinContract(linesValue, contractAmount float64) error {
+	if linesValue > contractAmount+0.005 {
+		return fiber.NewError(fiber.StatusBadRequest,
+			fmt.Sprintf("ยอดรายการ %.2f บาท มากกว่ามูลค่าสัญญา %.2f บาท", linesValue, contractAmount))
+	}
+	return nil
+}
+
 // insertWorkOrderLines inserts req.Lines into work_order_line, in order. amount is a
 // generated column (qty*unit_price), so it's never in the INSERT column list; the
 // computed discount/VAT/WHT amounts (woLineCalc, from calcWorkOrderLines) only feed the
@@ -897,7 +909,8 @@ func (h *WorkOrderHandler) UpdateLines(c *fiber.Ctx) error {
 	defer tx.Rollback(ctx)
 
 	var currentStatus string
-	if err := tx.QueryRow(ctx, `SELECT status FROM work_order WHERE id=$1 FOR UPDATE`, id).Scan(&currentStatus); err != nil {
+	var contractAmount float64
+	if err := tx.QueryRow(ctx, `SELECT status, COALESCE(contract_amount,0) FROM work_order WHERE id=$1 FOR UPDATE`, id).Scan(&currentStatus, &contractAmount); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return fiber.NewError(fiber.StatusNotFound, "work order not found")
 		}
@@ -917,6 +930,9 @@ func (h *WorkOrderHandler) UpdateLines(c *fiber.Ctx) error {
 
 	totalAmount, discountAmount, vatAmount, whtAmount, netAmount :=
 		calcWorkOrderLines(req.Lines, useDiscount, useVAT, useWHT)
+	if err := checkWOLinesWithinContract(totalAmount-discountAmount, contractAmount); err != nil {
+		return err
+	}
 
 	if _, err := tx.Exec(ctx, `
 		UPDATE work_order
@@ -1062,9 +1078,9 @@ func (h *WorkOrderHandler) update(c *fiber.Ctx, editApproved bool) error {
 			}
 		}
 	}
-	// Lowering contract_amount is only possible through edit-approved (increase / same value is fine).
+	// A REJECTED work order may not lower contract_amount (DRAFT, PENDING_APPROVAL and edit-approved may).
 	// 0.005 tolerance so numeric(…,2) round-trips never read as a decrease.
-	if !editApproved && req.ContractAmount < currentContractAmount-0.005 {
+	if !editApproved && currentStatus == "REJECTED" && req.ContractAmount < currentContractAmount-0.005 {
 		return fiber.NewError(fiber.StatusBadRequest, msgWOContractAmountLowerOnlyEditApproved)
 	}
 	// advance_deduct_amount: sent => stored as is; omitted => the stored amount is kept (never recomputed
@@ -1159,6 +1175,9 @@ func (h *WorkOrderHandler) update(c *fiber.Ctx, editApproved bool) error {
 			dt = *req.DiscountType
 		}
 		ta, da, va, wa, na := calcWorkOrderLines(req.Lines, ud, uv, uw)
+		if err := checkWOLinesWithinContract(ta-da, req.ContractAmount); err != nil {
+			return err
+		}
 		useDiscount, useVAT, useWHT, discountType = &ud, &uv, &uw, &dt
 		totalAmount, discountAmount, vatAmount, whtAmount, netAmount = &ta, &da, &va, &wa, &na
 	}
