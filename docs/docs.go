@@ -20952,6 +20952,10 @@ const docTemplate = `{
                 "section_head_id": {
                     "type": "integer"
                 },
+                "special_discount_amount": {
+                    "description": "flat baht before VAT; omitted = keep",
+                    "type": "number"
+                },
                 "start_date": {
                     "type": "string"
                 },
@@ -22990,6 +22994,10 @@ const docTemplate = `{
                     "items": {
                         "$ref": "#/definitions/models.WorkOrderLineInput"
                     }
+                },
+                "special_discount_amount": {
+                    "description": "flat baht before VAT; omitted = keep",
+                    "type": "number"
                 },
                 "use_discount": {
                     "type": "boolean"

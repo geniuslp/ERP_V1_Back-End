@@ -1726,6 +1726,7 @@ type WorkOrder struct {
 	// header flags plus aggregate total/discount/vat/wht/net amounts, computed server-side
 	// from work_order_line the same way PO aggregates from purchase_order_line.
 	UseDiscount    bool            `json:"use_discount"`
+	SpecialDiscountAmount float64 `json:"special_discount_amount"` // flat baht, already inside discount_amount
 	DiscountType   string          `json:"discount_type"` // pct | amt
 	UseVAT         bool            `json:"use_vat"`
 	UseWHT         bool            `json:"use_wht"`
@@ -1794,6 +1795,7 @@ type CreateWorkOrderRequest struct {
 	// Line items + header discount/VAT/WHT flags — mirrors PO's use_discount/discount_type/
 	// use_vat/use_wht + purchase_order_line structure, with cost_code replacing mat_code.
 	UseDiscount  *bool                `json:"use_discount"`
+	SpecialDiscountAmount *float64 `json:"special_discount_amount"` // flat baht before VAT; omitted = keep
 	DiscountType *string              `json:"discount_type" validate:"omitempty,oneof=pct amt"`
 	UseVAT       *bool                `json:"use_vat"`
 	UseWHT       *bool                `json:"use_wht"`
@@ -1837,6 +1839,7 @@ type WorkOrderLine struct {
 // UpdateWorkOrderLinesRequest replaces the full set of lines (+ discount/VAT/WHT flags) for a WO.
 type UpdateWorkOrderLinesRequest struct {
 	UseDiscount  *bool                `json:"use_discount"`
+	SpecialDiscountAmount *float64 `json:"special_discount_amount"` // flat baht before VAT; omitted = keep
 	DiscountType *string              `json:"discount_type" validate:"omitempty,oneof=pct amt"`
 	UseVAT       *bool                `json:"use_vat"`
 	UseWHT       *bool                `json:"use_wht"`

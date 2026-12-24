@@ -330,8 +330,15 @@ func (h *WorkOrderHandler) Create(c *fiber.Ctx) error {
 		discountType = *req.DiscountType
 	}
 
+	var specialDiscount float64
+	if req.SpecialDiscountAmount != nil {
+		specialDiscount = *req.SpecialDiscountAmount
+	}
+	if err := checkWOSpecialDiscount(req.Lines, useDiscount, specialDiscount); err != nil {
+		return err
+	}
 	totalAmount, discountAmount, vatAmount, whtAmount, netAmount :=
-		calcWorkOrderLines(req.Lines, useDiscount, useVAT, useWHT)
+		calcWorkOrderLines(req.Lines, useDiscount, useVAT, useWHT, specialDiscount)
 	if err := checkWOLinesWithinContract(totalAmount-discountAmount, req.ContractAmount); err != nil {
 		return err
 	}
@@ -351,6 +358,7 @@ func (h *WorkOrderHandler) Create(c *fiber.Ctx) error {
 			total_amount, discount_amount, vat_amount, wht_amount, net_amount,
 			project_name_text, subcontractor_signed_name, advance_deduct_amount, approver_id,
 			has_penalty, warranty_note, pr_id, advance_return_pct,
+			special_discount_amount,
 			created_by, updated_by
 		) VALUES (
 			$1,$2,$3,$4,$5,
@@ -365,6 +373,7 @@ func (h *WorkOrderHandler) Create(c *fiber.Ctx) error {
 			$38,$39,$40,$41,$42,
 			$43,$44,COALESCE($45,0),$46,
 			COALESCE($47,false),$48,NULLIF($49::bigint,0), COALESCE($50,0),
+			$51,
 			$30,$30
 		) RETURNING id`,
 		woNo, woDate, req.EmployerName, req.ProjectCode, req.ProjectScopeText,
@@ -379,6 +388,7 @@ func (h *WorkOrderHandler) Create(c *fiber.Ctx) error {
 		totalAmount, discountAmount, vatAmount, whtAmount, netAmount,
 		req.ProjectNameText, req.SubcontractorSignedName, advanceDeductAmount, req.ApproverID,
 		req.HasPenalty, req.WarrantyNote, req.PRID, req.AdvanceReturnPct,
+		specialDiscount,
 	).Scan(&woID)
 	if err != nil {
 		return fiber.NewError(fiber.StatusInternalServerError, "insert error: "+err.Error())
@@ -528,7 +538,7 @@ const workOrderSelectCols = `
 	wo.authorized_by, au.full_name, wo.subcontractor_signed_name, wo.remarks,
 	wo.created_at, wo.updated_at,
 	wo.use_discount, wo.discount_type, wo.use_vat, wo.use_wht,
-	wo.total_amount, wo.discount_amount, wo.vat_amount, wo.wht_amount, wo.net_amount,
+	wo.total_amount, wo.discount_amount, wo.vat_amount, wo.wht_amount, wo.net_amount, wo.special_discount_amount,
 	wo.supplier_id, wo.project_name_text, wo.advance_deduct_amount, wo.approver_id,
 	(SELECT COUNT(*) FROM work_order_edit_log wel WHERE wel.wo_id = wo.id) AS revision_round,
 	wo.updated_by, uu.full_name AS updated_by_name,
@@ -562,7 +572,7 @@ func scanWorkOrder(row interface{ Scan(dest ...any) error }) (*models.WorkOrder,
 		&w.AuthorizedBy, &w.AuthorizedByName, &w.SubcontractorSignedName, &w.Remarks,
 		&w.CreatedAt, &w.UpdatedAt,
 		&w.UseDiscount, &w.DiscountType, &w.UseVAT, &w.UseWHT,
-		&w.TotalAmount, &w.DiscountAmount, &w.VatAmount, &w.WhtAmount, &w.NetAmount,
+		&w.TotalAmount, &w.DiscountAmount, &w.VatAmount, &w.WhtAmount, &w.NetAmount, &w.SpecialDiscountAmount,
 		&w.SupplierID, &w.ProjectNameText, &w.AdvanceDeductAmount, &w.ApproverID, &w.RevisionRound,
 		&w.UpdatedBy, &w.UpdatedByName, &w.ApproverName, &w.ApprovedAt, &w.ApprovedByName,
 		&w.HasPenalty, &w.WarrantyNote, &w.PRID, &w.PRNo, &w.AdvanceReturnPct,
@@ -793,7 +803,7 @@ func fetchWorkOrderLines(ctx context.Context, db *pgxpool.Pool, woID int64) ([]m
 // total_amount, discount_amount, vat_amount, wht_amount, net_amount. Per-line
 // discount/VAT/WHT amounts aren't persisted (only the raw disc/vat_rate/wht_rate
 // inputs are, per the locked frontend field set), so only the aggregates are returned.
-func calcWorkOrderLines(lines []models.WorkOrderLineInput, useDiscount, useVAT, useWHT bool) (
+func calcWorkOrderLines(lines []models.WorkOrderLineInput, useDiscount, useVAT, useWHT bool, specialDiscount float64) (
 	totalAmount, discountAmount, vatAmount, whtAmount, netAmount float64,
 ) {
 	for _, l := range lines {
@@ -824,8 +834,24 @@ func calcWorkOrderLines(lines []models.WorkOrderLineInput, useDiscount, useVAT, 
 		vatAmount += vatAmt
 		whtAmount += whtAmt
 	}
+	// the special discount comes off before VAT / WHT, spread over the lines by value
+	if linesValue := totalAmount - discountAmount; specialDiscount > 0 && linesValue > 0 {
+		factor := (linesValue - specialDiscount) / linesValue
+		vatAmount *= factor
+		whtAmount *= factor
+		discountAmount += specialDiscount
+	}
 	netAmount = totalAmount - discountAmount + vatAmount - whtAmount
 	return
+}
+
+// checkWOSpecialDiscount: 0 .. the value of the lines after their own discounts.
+func checkWOSpecialDiscount(lines []models.WorkOrderLineInput, useDiscount bool, special float64) error {
+	total, discount, _, _, _ := calcWorkOrderLines(lines, useDiscount, false, false, 0)
+	if special < 0 || special > total-discount+0.005 {
+		return fiber.NewError(fiber.StatusBadRequest, "ส่วนลดพิเศษต้องไม่ติดลบ และไม่เกินยอดรายการ")
+	}
+	return nil
 }
 
 // checkWOLinesWithinContract: the lines (after discount, before VAT / WHT) may not be worth more than the contract.
@@ -909,8 +935,8 @@ func (h *WorkOrderHandler) UpdateLines(c *fiber.Ctx) error {
 	defer tx.Rollback(ctx)
 
 	var currentStatus string
-	var contractAmount float64
-	if err := tx.QueryRow(ctx, `SELECT status, COALESCE(contract_amount,0) FROM work_order WHERE id=$1 FOR UPDATE`, id).Scan(&currentStatus, &contractAmount); err != nil {
+	var contractAmount, specialDiscount float64
+	if err := tx.QueryRow(ctx, `SELECT status, COALESCE(contract_amount,0), special_discount_amount FROM work_order WHERE id=$1 FOR UPDATE`, id).Scan(&currentStatus, &contractAmount, &specialDiscount); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return fiber.NewError(fiber.StatusNotFound, "work order not found")
 		}
@@ -928,8 +954,14 @@ func (h *WorkOrderHandler) UpdateLines(c *fiber.Ctx) error {
 		discountType = *req.DiscountType
 	}
 
+	if req.SpecialDiscountAmount != nil {
+		specialDiscount = *req.SpecialDiscountAmount
+	}
+	if err := checkWOSpecialDiscount(req.Lines, useDiscount, specialDiscount); err != nil {
+		return err
+	}
 	totalAmount, discountAmount, vatAmount, whtAmount, netAmount :=
-		calcWorkOrderLines(req.Lines, useDiscount, useVAT, useWHT)
+		calcWorkOrderLines(req.Lines, useDiscount, useVAT, useWHT, specialDiscount)
 	if err := checkWOLinesWithinContract(totalAmount-discountAmount, contractAmount); err != nil {
 		return err
 	}
@@ -938,11 +970,11 @@ func (h *WorkOrderHandler) UpdateLines(c *fiber.Ctx) error {
 		UPDATE work_order
 		SET use_discount=$1, discount_type=$2, use_vat=$3, use_wht=$4,
 		    total_amount=$5, discount_amount=$6, vat_amount=$7, wht_amount=$8, net_amount=$9,
-		    updated_at=NOW(), updated_by=$10
+		    updated_at=NOW(), updated_by=$10, special_discount_amount=$12
 		WHERE id=$11`,
 		useDiscount, discountType, useVAT, useWHT,
 		totalAmount, discountAmount, vatAmount, whtAmount, netAmount,
-		claims.UserID, id,
+		claims.UserID, id, specialDiscount,
 	); err != nil {
 		return err
 	}
@@ -1165,8 +1197,14 @@ func (h *WorkOrderHandler) update(c *fiber.Ctx, editApproved bool) error {
 	// only when lines are sent; nil => COALESCE keeps the stored value so totals never desync.
 	var useDiscount, useVAT, useWHT *bool
 	var discountType *string
-	var totalAmount, discountAmount, vatAmount, whtAmount, netAmount *float64
+	var totalAmount, discountAmount, vatAmount, whtAmount, netAmount, specialDiscount *float64
 	if linesPresent {
+		var sd float64
+		if req.SpecialDiscountAmount != nil {
+			sd = *req.SpecialDiscountAmount
+		} else if err := h.db.QueryRow(ctx, `SELECT special_discount_amount FROM work_order WHERE id=$1`, id).Scan(&sd); err != nil {
+			return fiber.NewError(fiber.StatusInternalServerError, "ไม่สามารถอ่านข้อมูลหนังสือสั่งจ้างได้ กรุณาลองใหม่อีกครั้ง")
+		}
 		ud := req.UseDiscount != nil && *req.UseDiscount
 		uv := req.UseVAT != nil && *req.UseVAT
 		uw := req.UseWHT != nil && *req.UseWHT
@@ -1174,7 +1212,11 @@ func (h *WorkOrderHandler) update(c *fiber.Ctx, editApproved bool) error {
 		if req.DiscountType != nil && *req.DiscountType != "" {
 			dt = *req.DiscountType
 		}
-		ta, da, va, wa, na := calcWorkOrderLines(req.Lines, ud, uv, uw)
+		if err := checkWOSpecialDiscount(req.Lines, ud, sd); err != nil {
+			return err
+		}
+		specialDiscount = &sd
+		ta, da, va, wa, na := calcWorkOrderLines(req.Lines, ud, uv, uw, sd)
 		if err := checkWOLinesWithinContract(ta-da, req.ContractAmount); err != nil {
 			return err
 		}
@@ -1240,7 +1282,8 @@ func (h *WorkOrderHandler) update(c *fiber.Ctx, editApproved bool) error {
 			has_penalty = COALESCE($48, has_penalty),
 			warranty_note = $49,
 			pr_id = CASE WHEN $50::bigint IS NULL THEN pr_id WHEN $50::bigint = 0 THEN NULL ELSE $50::bigint END,
-			advance_return_pct = COALESCE($51, advance_return_pct)
+			advance_return_pct = COALESCE($51, advance_return_pct),
+			special_discount_amount = COALESCE($52, special_discount_amount)
 		WHERE id = $43`,
 		woDate, req.EmployerName, req.ProjectCode, req.ProjectScopeText,
 		req.SupplierID, req.SupplierName, req.ContactPerson, req.SupplierAddress, req.SupplierPhone,
@@ -1254,6 +1297,7 @@ func (h *WorkOrderHandler) update(c *fiber.Ctx, editApproved bool) error {
 		newStatus, claims.UserID, id,
 		req.ProjectNameText, req.SubcontractorSignedName, req.AdvanceDeductAmount, req.ApproverID,
 		req.HasPenalty, req.WarrantyNote, req.PRID, req.AdvanceReturnPct,
+		specialDiscount,
 	); err != nil {
 		return fiber.NewError(fiber.StatusInternalServerError, "update error: "+err.Error())
 	}
