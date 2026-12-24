@@ -207,8 +207,8 @@ func (h *FinanceHandler) SaveInstallments(c *fiber.Ctx) error {
 		if err := tx.QueryRow(ctx, `
 			SELECT EXISTS (SELECT 1 FROM purchase_order po
 			               WHERE po.id = $1 AND po.deleted_at IS NULL
-			                 AND EXISTS (SELECT 1 FROM purchase_order_line pol
-			                             WHERE pol.po_id = po.id AND pol.status <> 'CANCELLED' AND pol.qty_received > 0))`,
+			                 AND (po.is_advance_payment OR EXISTS (SELECT 1 FROM purchase_order_line pol
+			                             WHERE pol.po_id = po.id AND pol.status <> 'CANCELLED' AND pol.qty_received > 0)))`,
 			docID).Scan(&payable); err != nil {
 			return fiber.NewError(fiber.StatusInternalServerError, failMsg)
 		}

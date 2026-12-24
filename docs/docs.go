@@ -1735,7 +1735,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "status filters on approval: PENDING_APPROVAL (รออนุมัติ; PO PENDING_REAPPROVAL included) or\nAPPROVED (อนุมัติแล้ว); empty returns both. Any other value -\u003e 400. Each row also carries\napproval_status (the same two-value form). Recording a payment still requires APPROVED.\nEach row carries project_code and project_name (LEFT JOIN project; null when the\ndocument has no project or the code matches none).\nFor doc_type=PO, a non-deleted document additionally requires at least one\nnon-CANCELLED line with qty_received \u003e 0 — partial receipt is sufficient. This\ndoes not apply to WO. Each PO row carries receiving_status: FULLY_RECEIVED,\nPARTIALLY_RECEIVED or NOT_RECEIVED (null for WO), computed live from\npurchase_order_line.qty_received vs qty_ordered, not from grn or status_receive.",
+                "description": "status filters on approval: PENDING_APPROVAL (รออนุมัติ; PO PENDING_REAPPROVAL included) or\nAPPROVED (อนุมัติแล้ว); empty returns both. Any other value -\u003e 400. Each row also carries\napproval_status (the same two-value form). Recording a payment still requires APPROVED.\nEach row carries project_code and project_name (LEFT JOIN project; null when the\ndocument has no project or the code matches none).\nAn APPROVED PO with is_advance_payment is listed and payable without any receipt.\nFor doc_type=PO, a non-deleted document additionally requires at least one\nnon-CANCELLED line with qty_received \u003e 0 — partial receipt is sufficient. This\ndoes not apply to WO. Each PO row carries receiving_status: FULLY_RECEIVED,\nPARTIALLY_RECEIVED or NOT_RECEIVED (null for WO), computed live from\npurchase_order_line.qty_received vs qty_ordered, not from grn or status_receive.",
                 "produces": [
                     "application/json"
                 ],
@@ -19884,6 +19884,9 @@ const docTemplate = `{
                 "supplier_id"
             ],
             "properties": {
+                "advance_payment_note": {
+                    "type": "string"
+                },
                 "approver_id": {
                     "type": "integer"
                 },
@@ -19903,6 +19906,10 @@ const docTemplate = `{
                 },
                 "expected_date": {
                     "type": "string"
+                },
+                "is_advance_payment": {
+                    "description": "Advance payment: the PO shows on AP once approved, without waiting for receipt. Omitted = keep the stored value.",
+                    "type": "boolean"
                 },
                 "job_code": {
                     "description": "JobCode: optional here — if omitted, auto-filled from the source PR's job_code when\npr_id is set (never silently overwrites an explicit value). Required overall; if\nomitted with no pr_id (or the PR has no usable value), Create/Update returns 400.",
@@ -21152,6 +21159,9 @@ const docTemplate = `{
                 "supplier_id"
             ],
             "properties": {
+                "advance_payment_note": {
+                    "type": "string"
+                },
                 "approver_id": {
                     "description": "ApproverID is optional: omitted (or equal to the current approver) keeps the original approver; a different\none must come from the eligible pool and takes over the re-approval.",
                     "type": "integer"
@@ -21168,6 +21178,10 @@ const docTemplate = `{
                 },
                 "expected_date": {
                     "type": "string"
+                },
+                "is_advance_payment": {
+                    "description": "Advance payment: the PO shows on AP once approved, without waiting for receipt. Omitted = keep the stored value.",
+                    "type": "boolean"
                 },
                 "lines": {
                     "type": "array",
@@ -21927,6 +21941,9 @@ const docTemplate = `{
         "models.PurchaseOrder": {
             "type": "object",
             "properties": {
+                "advance_payment_note": {
+                    "type": "string"
+                },
                 "approval_signature": {
                     "description": "ApprovalSignature is populated only when Status == \"APPROVED\" — see POHandler.Get for the\napproval_log-first, po.approver_id-fallback resolution.",
                     "allOf": [
@@ -21973,6 +21990,10 @@ const docTemplate = `{
                 },
                 "expected_date": {
                     "type": "string"
+                },
+                "is_advance_payment": {
+                    "description": "Advance payment: the PO shows on AP once approved, without waiting for receipt.",
+                    "type": "boolean"
                 },
                 "job_code": {
                     "description": "required — one of the 12 fixed job type codes, see handlers.JobTypes. Replaces the old work_type (P|E|S|F|G|H) column.",

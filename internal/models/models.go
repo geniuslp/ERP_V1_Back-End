@@ -1115,6 +1115,9 @@ type PurchaseOrder struct {
 	Remarks          *string   `json:"remarks,omitempty" db:"remarks"`
 	ReceiverName     *string   `json:"receiver_name,omitempty" db:"receiver_name"`
 	ReceiverPhone    *string   `json:"receiver_phone,omitempty" db:"receiver_phone"`
+	// Advance payment: the PO shows on AP once approved, without waiting for receipt.
+	IsAdvancePayment   bool `json:"is_advance_payment"`
+	AdvancePaymentNote *string `json:"advance_payment_note,omitempty"`
 	CreatedBy        int64     `json:"created_by" db:"created_by"`
 	CreatedAt        time.Time `json:"created_at" db:"created_at"`
 	UpdatedAt        time.Time `json:"updated_at" db:"updated_at"`
@@ -1223,6 +1226,9 @@ type CreatePORequest struct {
 	Remarks       *string `json:"remarks,omitempty"`
 	ReceiverName  *string `json:"receiver_name,omitempty"`
 	ReceiverPhone *string `json:"receiver_phone,omitempty"`
+	// Advance payment: the PO shows on AP once approved, without waiting for receipt. Omitted = keep the stored value.
+	IsAdvancePayment   *bool `json:"is_advance_payment,omitempty"`
+	AdvancePaymentNote *string `json:"advance_payment_note,omitempty"`
 	Status        string  `json:"status" validate:"omitempty,oneof=DRAFT PENDING_APPROVAL"`
 	OrderType     string  `json:"order_type,omitempty"` // "stock" | "cost" — defaults to "stock"
 	// JobCode: optional here — if omitted, auto-filled from the source PR's job_code when
@@ -1309,6 +1315,9 @@ type EditApprovedPORequest struct {
 	Remarks       *string              `json:"remarks,omitempty"`
 	ReceiverName  *string              `json:"receiver_name,omitempty"`
 	ReceiverPhone *string              `json:"receiver_phone,omitempty"`
+	// Advance payment: the PO shows on AP once approved, without waiting for receipt. Omitted = keep the stored value.
+	IsAdvancePayment   *bool `json:"is_advance_payment,omitempty"`
+	AdvancePaymentNote *string `json:"advance_payment_note,omitempty"`
 	UseDiscount   *bool                `json:"use_discount,omitempty"`
 	DiscountType  *string              `json:"discount_type,omitempty" validate:"omitempty,oneof=pct amt"`
 	UseVAT        *bool                `json:"use_vat,omitempty"`
@@ -2011,6 +2020,9 @@ type PayableDoc struct {
 	ReceivingStatus *string `json:"receiving_status,omitempty"`
 	// CanRecordPayment: false only when a PO is NOT_RECEIVED, true otherwise (approval is separate). See canRecordPayment.
 	CanRecordPayment bool `json:"can_record_payment"`
+	// PO only: advance payment flag and its note (see purchase_order.is_advance_payment).
+	IsAdvancePayment   bool    `json:"is_advance_payment"`
+	AdvancePaymentNote *string `json:"advance_payment_note"`
 	// ProjectCount/Projects list the distinct projects of the document: one header project for
 	// PO/WO, the distinct line projects (line order) for petty cash (doc_type 'PC').
 	// project_code/project_name above stay the primary (first) project.

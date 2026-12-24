@@ -206,6 +206,8 @@ type poListRow struct {
 	// DiscountAmount lets clients show "pre-VAT after discount" = total_amount - discount_amount
 	// (stored total_amount is the pre-discount sum of line bases).
 	DiscountAmount float64 `json:"discount_amount"`
+	// PreVATAmount: the value before VAT / WHT after every discount (line 1 / 2 / 3 and Special Discount).
+	PreVATAmount float64 `json:"pre_vat_amount"`
 	// PaidAmount / PaymentStatus: net payment_log total for this PO and UNPAID | PARTIAL | PAID vs net_amount.
 	PaidAmount    float64   `json:"paid_amount"`
 	PaymentStatus string    `json:"payment_status"`
@@ -230,7 +232,9 @@ var poListSelectSQL = `
 		       ` + poPaidAmountSQL + ` AS paid_amount, ` + poPaymentStatusSQL + ` AS payment_status,
 		       ` + poPRRefsSQL + ` AS pr_refs,
 		       po.last_edited_at, leu.full_name AS last_edited_by_name,
-		       po.dept_code, dpt.dept_name, po.is_flagged
+		       po.dept_code, dpt.dept_name, po.is_flagged,
+		       ROUND(COALESCE(po.total_amount, 0) - COALESCE(po.discount_amount, 0) - COALESCE(po.step_discount_amount, 0)
+		             - CASE WHEN po.special_discount_avg THEN 0 ELSE COALESCE(po.special_discount_amount, 0) END, 2)::float8 AS pre_vat_amount
 		FROM purchase_order po
 		LEFT JOIN supplier s ON s.id = po.supplier_id
 		LEFT JOIN project pj ON pj.project_code = po.project_code
@@ -341,7 +345,7 @@ func scanPOListRows(rows pgx.Rows) ([]poListRow, error) {
 			&r.CreatedByName, &r.UpdatedByName, &r.ApprovedAt, &r.ApprovedByName, &r.ApproverName,
 			&r.RevisionRound, &r.PRNos, &r.PRIDs, &terms, &r.DepositPaid, &r.Remarks, &r.DiscountAmount,
 			&r.PaidAmount, &r.PaymentStatus, &r.PRRefs, &r.LastEditedAt, &r.LastEditedByName,
-				&r.DeptCode, &r.DeptName, &r.IsFlagged); err != nil {
+				&r.DeptCode, &r.DeptName, &r.IsFlagged, &r.PreVATAmount); err != nil {
 			return nil, err
 		}
 		r.Credit = poCredit(terms)
@@ -899,7 +903,7 @@ func (h *POHandler) Get(c *fiber.Ctx) error {
 		       po.use_discount, po.discount_type, po.discount_amount,
 		       po.use_vat, po.use_wht, po.wht_amount,
 		       po.status, po.status_receive, po.order_type, po.job_code, po.payment_terms, po.remarks,
-		       po.receiver_name, po.receiver_phone,
+		       po.receiver_name, po.receiver_phone, po.is_advance_payment, po.advance_payment_note,
 		       po.created_by, po.created_at, po.updated_at,
 		       COALESCE(s.supplier_name, ''),
 		       s.office_phone, s.sales_person,
@@ -933,7 +937,7 @@ func (h *POHandler) Get(c *fiber.Ctx) error {
 		&po.UseDiscount, &po.DiscountType, &po.DiscountAmount,
 		&po.UseVAT, &po.UseWHT, &po.WHTAmount,
 		&po.Status, &po.StatusReceive, &po.OrderType, &po.JobCode, &po.PaymentTerms, &po.Remarks,
-		&po.ReceiverName, &po.ReceiverPhone,
+		&po.ReceiverName, &po.ReceiverPhone, &po.IsAdvancePayment, &po.AdvancePaymentNote,
 		&po.CreatedBy, &po.CreatedAt, &po.UpdatedAt,
 		&po.SupplierName,
 		&po.OfficePhone, &po.SalesPerson,
@@ -1498,15 +1502,17 @@ func (h *POHandler) createPOTx(ctx context.Context, userID int64, req models.Cre
 		   total_amount, vat_amount, net_amount, expected_date,
 		   use_discount, discount_type, discount_amount, use_vat, use_wht, wht_amount,
 		   status, order_type, job_code, payment_terms, remarks, receiver_name, receiver_phone, created_by, dept_code,
-		   special_discount_type, special_discount_value, special_discount_avg, special_discount_amount, step_discount_amount, vat_amount_manual)
+		   special_discount_type, special_discount_value, special_discount_avg, special_discount_amount, step_discount_amount, vat_amount_manual,
+		   is_advance_payment, advance_payment_note)
 		VALUES ($1,CURRENT_DATE,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,
-		        $31,$32,$33,$34,$35,$36)
+		        $31,$32,$33,$34,$35,$36,COALESCE($37::boolean,false),CASE WHEN $37::boolean THEN $38::text END)
 		RETURNING id`,
 		poNo, req.SupplierID, req.PRID, req.RFQID, req.LocationText, warehouseCode, projectCode, requestedBy, req.ApproverID, req.Ref, req.Currency,
 		totalAmount, vatAmount, netAmount, req.ExpectedDate,
 		useDiscount, discountType, discountAmount, useVAT, useWHT, whtAmount,
 		status, req.OrderType, *jobCode, req.PaymentTerms, req.Remarks, req.ReceiverName, req.ReceiverPhone, userID, req.DeptCode,
 		special.Type, special.Value, special.Avg, tot.special, tot.step, vatManual,
+		req.IsAdvancePayment, req.AdvancePaymentNote,
 	).Scan(&poID)
 	if err != nil {
 		var pgErr *pgconn.PgError
@@ -2087,6 +2093,8 @@ func (h *POHandler) Update(c *fiber.Ctx) error {
 		    dept_code=$30,
 		    special_discount_type=$31, special_discount_value=$32, special_discount_avg=$33, special_discount_amount=$34, step_discount_amount=$35,
 		    vat_amount_manual=$36,
+		    is_advance_payment=COALESCE($37::boolean, is_advance_payment),
+		    advance_payment_note=CASE WHEN $37::boolean IS NULL THEN advance_payment_note WHEN $37::boolean THEN $38::text END,
 		    updated_at=NOW(), updated_by=$28, last_edited_at=NOW(), last_edited_by=$28
 		WHERE id=$29`,
 		req.SupplierID, req.PRID, req.RFQID, req.LocationText, warehouseCode, projectCode, requestedBy, req.ApproverID, req.Ref,
@@ -2096,6 +2104,7 @@ func (h *POHandler) Update(c *fiber.Ctx) error {
 		orderType, *jobCode, req.ReceiverName, req.ReceiverPhone,
 		claims.UserID, poID, deptCode,
 		special.Type, special.Value, special.Avg, tot.special, tot.step, vatManual,
+		req.IsAdvancePayment, req.AdvancePaymentNote,
 	); err != nil {
 		if pgErr, ok := err.(*pgconn.PgError); ok && pgErr.Code == "23503" {
 			detail := "invalid supplier_id, pr_id, rfq_id, warehouse_code or project_code"
@@ -2607,6 +2616,8 @@ func (h *POHandler) EditApprovedPO(c *fiber.Ctx) error {
 		    approver_id=COALESCE($23, approver_id),
 		    special_discount_type=$24, special_discount_value=$25, special_discount_avg=$26, special_discount_amount=$27, step_discount_amount=$28,
 		    vat_amount_manual=$29,
+		    is_advance_payment=COALESCE($30::boolean, is_advance_payment),
+		    advance_payment_note=CASE WHEN $30::boolean IS NULL THEN advance_payment_note WHEN $30::boolean THEN $31::text END,
 		    status='PENDING_REAPPROVAL', updated_at=NOW(), updated_by=$21, last_edited_at=NOW(), last_edited_by=$21
 		WHERE id=$22`,
 		req.SupplierID, req.LocationText, req.ProjectCode, req.RequestedBy, req.WarehouseCode, req.Currency, req.ExpectedDate,
@@ -2614,6 +2625,7 @@ func (h *POHandler) EditApprovedPO(c *fiber.Ctx) error {
 		useDiscount, discountType, discountAmount, useVAT, useWHT, whtAmount,
 		claims.UserID, poID, newApproverID,
 		special.Type, special.Value, special.Avg, tot.special, tot.step, vatManual,
+		req.IsAdvancePayment, req.AdvancePaymentNote,
 	); err != nil {
 		return fiber.NewError(fiber.StatusInternalServerError, "failed to update PO: "+err.Error())
 	}

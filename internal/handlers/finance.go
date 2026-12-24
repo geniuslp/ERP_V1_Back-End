@@ -132,6 +132,7 @@ func fillPayableProjects(p *models.PayableDoc, projectsJSON *string) {
 // @Description  approval_status (the same two-value form). Recording a payment still requires APPROVED.
 // @Description  Each row carries project_code and project_name (LEFT JOIN project; null when the
 // @Description  document has no project or the code matches none).
+// @Description  An APPROVED PO with is_advance_payment is listed and payable without any receipt.
 // @Description  For doc_type=PO, a non-deleted document additionally requires at least one
 // @Description  non-CANCELLED line with qty_received > 0 — partial receipt is sufficient. This
 // @Description  does not apply to WO. Each PO row carries receiving_status: FULLY_RECEIVED,
@@ -186,9 +187,10 @@ func (h *FinanceHandler) ListPayableDocs(c *fiber.Ctx) error {
 		// WO has no receiving concept, so this is scoped to doc_type == 'PO' only.
 		if f.DocType == "PO" {
 			where = append(where, "d.deleted_at IS NULL")
-			// Every PO in the list (approved or still awaiting approval / re-approval) must have received something.
-			where = append(where, `EXISTS (SELECT 1 FROM purchase_order_line pol
-				WHERE pol.po_id = d.id AND pol.status <> 'CANCELLED' AND pol.qty_received > 0)`)
+			// Every PO in the list (approved or still awaiting approval / re-approval) must have received something,
+			// except an APPROVED advance-payment PO, which is payable before delivery.
+			where = append(where, `((d.is_advance_payment AND d.status = 'APPROVED') OR EXISTS (SELECT 1 FROM purchase_order_line pol
+				WHERE pol.po_id = d.id AND pol.status <> 'CANCELLED' AND pol.qty_received > 0))`)
 		}
 		i := startIdx
 		if f.ProjectCode != "" {
@@ -315,6 +317,7 @@ func (h *FinanceHandler) ListPayableDocs(c *fiber.Ctx) error {
 		netSelect = "(COALESCE(d.total_amount, 0) - COALESCE(d.discount_amount, 0))"
 	}
 	billsPaidSQL, retentionSQL := payableBillsSQL(f.DocType)
+	advanceSelect := payableAdvanceSQL(f.DocType)
 	projCode, projectsExpr := payableProjectSQL(f.DocType)
 	listSQL :=fmt.Sprintf(`
 		SELECT d.id, d.%s, $1 AS doc_type, %s AS project_code, pj.project_name, %s AS net_amount, d.status,
@@ -328,12 +331,13 @@ func (h *FinanceHandler) ListPayableDocs(c *fiber.Ctx) error {
 		       %s AS requested_by_name,
 		       %s AS payee_name,
 		       %s AS bills_paid,
-		       %s AS retention_amount
+		       %s AS retention_amount,
+		       %s
 		FROM %s d
 		LEFT JOIN project pj ON pj.project_code = %s
 		WHERE %s
 		ORDER BY d.id DESC
-		LIMIT $%d OFFSET $%d`, noCol, projCode, netSelect, receivingStatusSelect, projectsExpr, payableApprovalStatusSQL, payableSupplierSQL(f.DocType), apVoucherSelect, requestedBySelect, payeeSelect, billsPaidSQL, retentionSQL, table, projCode,
+		LIMIT $%d OFFSET $%d`, noCol, projCode, netSelect, receivingStatusSelect, projectsExpr, payableApprovalStatusSQL, payableSupplierSQL(f.DocType), apVoucherSelect, requestedBySelect, payeeSelect, billsPaidSQL, retentionSQL, advanceSelect, table, projCode,
 		listClause, nextIdx, nextIdx+1)
 
 	rows, err := h.db.Query(ctx, listSQL, listArgs...)
@@ -346,12 +350,12 @@ func (h *FinanceHandler) ListPayableDocs(c *fiber.Ctx) error {
 	for rows.Next() {
 		var p models.PayableDoc
 		var projectsJSON *string
-		if err := rows.Scan(&p.Id, &p.DocNo, &p.DocType, &p.ProjectCode, &p.ProjectName, &p.NetAmount, &p.Status, &p.PaidAmount, &p.ReceivingStatus, &projectsJSON, &p.ApprovalStatus, &p.SupplierName, &p.ApVoucherNos, &p.RequestedByName, &p.PayeeName, &p.BillsPaid, &p.RetentionAmount); err != nil {
+		if err := rows.Scan(&p.Id, &p.DocNo, &p.DocType, &p.ProjectCode, &p.ProjectName, &p.NetAmount, &p.Status, &p.PaidAmount, &p.ReceivingStatus, &projectsJSON, &p.ApprovalStatus, &p.SupplierName, &p.ApVoucherNos, &p.RequestedByName, &p.PayeeName, &p.BillsPaid, &p.RetentionAmount, &p.IsAdvancePayment, &p.AdvancePaymentNote); err != nil {
 			return err
 		}
 		fillPayableProjects(&p, projectsJSON)
 		p.RemainingToPay = math.Max(p.NetAmount-p.RetentionAmount-p.PaidAmount-p.BillsPaid, 0)
-		p.CanRecordPayment = canRecordPayment(p.ReceivingStatus)
+		p.CanRecordPayment = p.IsAdvancePayment || canRecordPayment(p.ReceivingStatus)
 		items = append(items, p)
 	}
 	if err := rows.Err(); err != nil {
@@ -507,12 +511,14 @@ func (h *FinanceHandler) RecordPayment(c *fiber.Ctx) error {
 
 	// PO only: goods must have been received (same definition as the finance list). Read-only check;
 	// nothing has been written yet, and the PO row is already locked above.
+	// An advance-payment PO skips this: it is paid before delivery.
 	if req.DocType == "PO" {
 		var receiving *string
-		if err := tx.QueryRow(ctx, `SELECT `+poReceivingStatusSelect+` FROM purchase_order d WHERE d.id = $1`, req.DocID).Scan(&receiving); err != nil {
+		var advance bool
+		if err := tx.QueryRow(ctx, `SELECT `+poReceivingStatusSelect+`, d.is_advance_payment FROM purchase_order d WHERE d.id = $1`, req.DocID).Scan(&receiving, &advance); err != nil {
 			return fiber.NewError(fiber.StatusInternalServerError, failMsg)
 		}
-		if !receiptAllowsPayment(receiving) {
+		if !advance && !receiptAllowsPayment(receiving) {
 			return fiber.NewError(fiber.StatusBadRequest, "ยังไม่ได้รับของ ไม่สามารถบันทึกการจ่ายเงินได้")
 		}
 	}
@@ -760,11 +766,12 @@ func (h *FinanceHandler) GetPayableDoc(c *fiber.Ctx) error {
 		       %s AS approval_status,
 		       %s AS supplier_name,
 		       %s AS bills_paid,
-		       %s AS retention_amount
+		       %s AS retention_amount,
+		       %s
 		FROM %s d
 		LEFT JOIN project pj ON pj.project_code = %s
-		WHERE d.id = $2`, noCol, projCode, detailNet, receiving, projectsExpr, payableApprovalStatusSQL, payableSupplierSQL(docType), billsPaidSQL, retentionSQL, table, projCode), docType, docID,
-	).Scan(&p.Id, &p.DocNo, &p.DocType, &p.ProjectCode, &p.ProjectName, &p.NetAmount, &p.Status, &p.PaidAmount, &p.ReceivingStatus, &projectsJSON, &p.ApprovalStatus, &p.SupplierName, &p.BillsPaid, &p.RetentionAmount)
+		WHERE d.id = $2`, noCol, projCode, detailNet, receiving, projectsExpr, payableApprovalStatusSQL, payableSupplierSQL(docType), billsPaidSQL, retentionSQL, payableAdvanceSQL(docType), table, projCode), docType, docID,
+	).Scan(&p.Id, &p.DocNo, &p.DocType, &p.ProjectCode, &p.ProjectName, &p.NetAmount, &p.Status, &p.PaidAmount, &p.ReceivingStatus, &projectsJSON, &p.ApprovalStatus, &p.SupplierName, &p.BillsPaid, &p.RetentionAmount, &p.IsAdvancePayment, &p.AdvancePaymentNote)
 	if err == pgx.ErrNoRows {
 		return fiber.NewError(fiber.StatusNotFound, fmt.Sprintf("ไม่พบเอกสาร %s id %d", docType, docID))
 	}
@@ -773,8 +780,16 @@ func (h *FinanceHandler) GetPayableDoc(c *fiber.Ctx) error {
 	}
 	fillPayableProjects(&p, projectsJSON)
 	p.RemainingToPay = math.Max(p.NetAmount-p.RetentionAmount-p.PaidAmount-p.BillsPaid, 0)
-	p.CanRecordPayment = canRecordPayment(p.ReceivingStatus)
+	p.CanRecordPayment = p.IsAdvancePayment || canRecordPayment(p.ReceivingStatus)
 	return c.JSON(fiber.Map{"success": true, "data": p})
+}
+
+// payableAdvanceSQL: the advance-payment flag and note of a document (alias d); only purchase orders have them.
+func payableAdvanceSQL(docType string) string {
+	if docType == "PO" {
+		return "d.is_advance_payment, d.advance_payment_note"
+	}
+	return "false, NULL::text"
 }
 
 // payableBillsSQL: SQL (alias d) for what the SAVED AP bills of a document paid and the retention they hold.
@@ -808,7 +823,9 @@ func payableSupplierSQL(docType string) string {
 // poPayableValueSQL is the PO value the AP pages show and pay against (alias d): the plain money amount, i.e. total less
 // discount, WITHOUT VAT and WITHOUT withholding tax. A PO that is not fully received only shows what was received so far:
 // that amount scaled by the received share of the lines (each line capped at its ordered qty, line value before VAT/WHT).
+// An advance-payment PO shows the whole value from the start.
 const poPayableValueSQL = `COALESCE((SELECT CASE
+		WHEN d.is_advance_payment THEN base.v
 		WHEN COUNT(*) > 0 AND BOOL_AND(pol.qty_received >= pol.qty_ordered) THEN base.v
 		WHEN SUM(pol.line_net - pol.line_vat + pol.line_wht) > 0 THEN ROUND(base.v * SUM((pol.line_net - pol.line_vat + pol.line_wht) * LEAST(pol.qty_received / pol.qty_ordered, 1)) / SUM(pol.line_net - pol.line_vat + pol.line_wht), 2)
 		ELSE base.v END
