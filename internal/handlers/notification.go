@@ -125,8 +125,8 @@ func (h *NotificationHandler) StartListener() {
 	go h.Hub.Listen(context.Background(), h.cfg.DatabaseURL, h.db)
 }
 
-// StartCalendarReminders writes the 30-days-before-On-site notifications (fn_calendar_reminders, migration 110) at
-// start-up and then every hour. The function remembers what it already reminded, so running it often is harmless.
+// StartCalendarReminders writes the On-site date notifications (fn_calendar_reminders, migrations 110, 125) at
+// start-up and then every minute. The function remembers what it already reminded, so running it often is harmless.
 func (h *NotificationHandler) StartCalendarReminders() {
 	go func() {
 		for {
@@ -136,7 +136,7 @@ func (h *NotificationHandler) StartCalendarReminders() {
 			} else if n > 0 {
 				log.Printf("calendar reminders: %d PO date(s)", n)
 			}
-			time.Sleep(time.Hour)
+			time.Sleep(time.Minute)
 		}
 	}()
 }
