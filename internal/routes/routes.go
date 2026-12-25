@@ -441,11 +441,15 @@ func Register(app *fiber.App, db *pgxpool.Pool, cfg *config.Config) {
 	memoPD.Get("/", middleware.RequireMenuPermission(db, "MENU_MEMO_PD_LIST", "read"), memoPDH.List)
 	memoPD.Get("/for-pr", middleware.RequireMenuPermission(db, "MENU_PR_CREATE", "write"), memoPDH.ForPR)
 	memoPD.Get("/:id/pr-lines", middleware.RequireMenuPermission(db, "MENU_PR_CREATE", "write"), memoPDH.PRLines)
+	memoPD.Get("/product-status", middleware.RequireMenuPermission(db, "MENU_MEMO_PD_STATUS", "read"), memoPDH.ProductStatus)
 	memoPD.Get("/approval", middleware.RequireMenuPermission(db, "MENU_MEMO_PD_APPROVAL", "read"), memoPDH.ListApproval)
 	memoPD.Get("/:id", memoPDH.Get) // read right of 1.2 / 2.2 / 3.2 is checked inside the handler
 	memoPD.Put("/scrap-sheet-printed", middleware.RequireMenuPermission(db, "MENU_MEMO_PD_LIST", "read"), memoPDH.ScrapSheetPrinted)
 	memoPD.Put("/:id/approve", middleware.RequireMenuPermission(db, "MENU_MEMO_PD_APPROVAL", "write"), memoPDH.Approve)
 	memoPD.Put("/:id/ic-record", middleware.RequireMenuPermission(db, "MENU_MEMO_PD_APPROVAL", "write"), memoPDH.IcRecord)
+	memoPD.Put("/:id/check-printed", memoPDH.CheckPrinted) // visibility checked inside
+	memoPD.Put("/:id/items/:itemId/reject", middleware.RequireMenuPermission(db, "MENU_PR_CREATE", "write"), memoPDH.RejectItem)
+	memoPD.Delete("/:id/items/:itemId", memoPDH.RemoveRejectedItem) // creator / admin: checked inside
 	memoPD.Put("/:id/reject", middleware.RequireMenuPermission(db, "MENU_MEMO_PD_APPROVAL", "write"), memoPDH.Reject)
 	memoPD.Put("/:id", memoPDH.Update) // creator (1.2 write) / assigned approver while pending / admin: checked inside
 	memoPD.Delete("/:id", middleware.RequireMenuPermission(db, "MENU_MEMO_PD_LIST", "delete"), memoPDH.Delete)

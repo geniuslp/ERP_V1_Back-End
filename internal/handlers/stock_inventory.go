@@ -50,10 +50,8 @@ func (h *StockInventoryHandler) List(c *fiber.Ctx) error {
 	i := 1
 
 	if f.Search != "" {
-		where = append(where, fmt.Sprintf("(si.mat_code ILIKE $%d OR si.item_name ILIKE $%d)", i, i+1))
-		like := "%" + f.Search + "%"
-		args = append(args, like, like)
-		i += 2
+		where = append(where, matSearchSQL(f.Search, &args, "si.mat_code", "si.item_name", matSearchNames("si.mat_code")))
+		i = len(args) + 1
 	}
 	if f.WarehouseCode != "" {
 		where = append(where, fmt.Sprintf("l.warehouse_code = $%d", i))

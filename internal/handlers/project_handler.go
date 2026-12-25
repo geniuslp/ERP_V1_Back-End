@@ -39,7 +39,7 @@ const projectSelectCols = `p.id, p.project_code, p.project_name, p.location_code
 	p.owner_id, u.full_name AS owner_name, p.owner_name AS project_owner_name,
 	p.customer_id, cu.customer_name,
 	p.responsible_person_name, p.job_codes,
-	p.budget_amount, p.vo_amount::float8, p.cost_amount::float8, p.project_kind, p.project_tier,
+	p.budget_amount, p.vo_amount::float8, p.cost_amount::float8, p.budget_currency, p.cost_currency, p.project_kind, p.project_tier,
 	COALESCE((SELECT string_agg(ru.username, ', ' ORDER BY ru.username)
 		FROM project_responsible_person prp JOIN users ru ON ru.id = prp.user_id
 		WHERE prp.project_id = p.id), '') AS responsible_usernames,
@@ -85,7 +85,7 @@ func scanProjectFull(p *models.ProjectFull, row pgx.Row) error {
 		&p.OwnerID, &p.OwnerName, &p.ProjectOwnerName,
 		&p.CustomerID, &p.CustomerName,
 		&p.ResponsiblePersonName, &p.JobCodes,
-		&p.BudgetAmount, &p.VOAmount, &p.CostAmount, &p.ProjectKind, &p.ProjectTier, &p.ResponsibleUsernames, &p.RelatedUsernames, &p.SpentAmount, &p.PaidAmount, &p.RemainingAmount, &p.ConsultantName, &p.ConsultantPhone,
+		&p.BudgetAmount, &p.VOAmount, &p.CostAmount, &p.BudgetCurrency, &p.CostCurrency, &p.ProjectKind, &p.ProjectTier, &p.ResponsibleUsernames, &p.RelatedUsernames, &p.SpentAmount, &p.PaidAmount, &p.RemainingAmount, &p.ConsultantName, &p.ConsultantPhone,
 		&p.StartDate, &p.EndDate, &p.Status, &p.IsActive,
 		&p.CreatedAt, &p.UpdatedAt, &p.CreatedBy, &p.UpdatedBy)
 }
@@ -609,12 +609,12 @@ func (h *ProjectHandler) Create(c *fiber.Ctx) error {
 			INSERT INTO project
 			    (project_code, project_name, location_code, dept_code, owner_id, owner_name, customer_id, responsible_person_name, job_codes,
 			     budget_amount, consultant_name, consultant_phone, start_date, end_date,
-			     status, is_active, created_at, updated_at, created_by, updated_by, vo_amount, project_kind, cost_amount)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,true,now(),now(),$16,$16,$17,$18,$19)
+			     status, is_active, created_at, updated_at, created_by, updated_by, vo_amount, project_kind, cost_amount, budget_currency, cost_currency)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,true,now(),now(),$16,$16,$17,$18,$19,COALESCE($20,'THB'),COALESCE($21,'THB'))
 			RETURNING id`,
 			projectCode, req.ProjectName, req.LocationCode, req.DeptCode, req.OwnerID, req.ProjectOwnerName, req.CustomerID, req.ResponsiblePersonName, req.JobCodes,
 			budgetAmount, req.ConsultantName, req.ConsultantPhone,
-			req.StartDate, req.EndDate, req.Status, claims.UserID, voAmount, kind, amountOrZero(req.CostAmount),
+			req.StartDate, req.EndDate, req.Status, claims.UserID, voAmount, kind, amountOrZero(req.CostAmount), req.BudgetCurrency, req.CostCurrency,
 		).Scan(&id)
 		if err == nil {
 			if err := sp.Commit(ctx); err != nil {
@@ -849,12 +849,13 @@ func (h *ProjectHandler) Update(c *fiber.Ctx) error {
 		SET project_code=$1, project_name=$2, location_code=$3, dept_code=$4, owner_id=$5,
 		    owner_name=$6, customer_id=$7, responsible_person_name=$8, job_codes=$9,
 		    budget_amount=$10, consultant_name=$11, consultant_phone=$12,
-		    start_date=$13, end_date=$14, status=$15, is_active=$16, updated_at=now(), updated_by=$17, vo_amount=$19, project_kind=$20, cost_amount=$21
+		    start_date=$13, end_date=$14, status=$15, is_active=$16, updated_at=now(), updated_by=$17, vo_amount=$19, project_kind=$20, cost_amount=$21,
+		    budget_currency=COALESCE($22, budget_currency), cost_currency=COALESCE($23, cost_currency)
 		WHERE id=$18`,
 		req.ProjectCode, req.ProjectName, req.LocationCode, req.DeptCode, req.OwnerID,
 		req.ProjectOwnerName, req.CustomerID, req.ResponsiblePersonName, req.JobCodes,
 		budgetAmount, req.ConsultantName, req.ConsultantPhone,
-		req.StartDate, req.EndDate, req.Status, *isActive, claims.UserID, id, voAmount, kind, amountOrZero(req.CostAmount))
+		req.StartDate, req.EndDate, req.Status, *isActive, claims.UserID, id, voAmount, kind, amountOrZero(req.CostAmount), req.BudgetCurrency, req.CostCurrency)
 	if err != nil {
 		if pgErr, ok := err.(*pgconn.PgError); ok {
 			if pgErr.Code == "23505" {

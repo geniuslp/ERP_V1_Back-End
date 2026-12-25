@@ -332,8 +332,7 @@ func (h *StockByProjectHandler) warehouseBalance(ctx context.Context, wh, search
 		}
 	}
 	if search != "" {
-		args = append(args, "%"+search+"%")
-		where = append(where, fmt.Sprintf("(si.mat_code ILIKE $%[1]d OR si.item_name ILIKE $%[1]d OR mn.mat_name ILIKE $%[1]d OR sp.spec_description ILIKE $%[1]d OR si.description_store ILIKE $%[1]d)", len(args)))
+		where = append(where, matSearchSQL(search, &args, "si.mat_code", "si.item_name", "mn.mat_name", "sp.spec_description", "br.brand_name", "si.description_store"))
 	}
 	whereStr := strings.Join(where, " AND ")
 	join := `FROM stock_item si
@@ -394,9 +393,7 @@ func (h *StockByProjectHandler) projectBalance(ctx context.Context, projectCode,
 		where = append(where, sqlJobCostMatch(len(args)))
 	}
 	if search != "" {
-		args = append(args, "%"+search+"%")
-		where = append(where, fmt.Sprintf(
-			"(ici.mat_code ILIKE $%[1]d OR NULLIF(TRIM(CONCAT_WS(' ', NULLIF(TRIM(mn.mat_name), ''), NULLIF(TRIM(sp.spec_description), ''), NULLIF(REGEXP_REPLACE(TRIM(br.brand_name), '^-+$', ''), ''))), '') ILIKE $%[1]d)", len(args)))
+		where = append(where, matSearchSQL(search, &args, "ici.mat_code", "mn.mat_name", "sp.spec_description", "br.brand_name"))
 	}
 	whereStr := strings.Join(where, " AND ")
 	join := `FROM ` + sqlProjectStockBase + ` ici
@@ -514,8 +511,7 @@ func (h *StockByProjectHandler) ListTransactions(c *fiber.Ctx) error {
 		where = append(where, fmt.Sprintf("t.txn_date <= $%d", len(args)))
 	}
 	if f.Search != "" {
-		args = append(args, "%"+f.Search+"%")
-		where = append(where, fmt.Sprintf("(si.mat_code ILIKE $%[1]d OR si.item_name ILIKE $%[1]d)", len(args)))
+		where = append(where, matSearchSQL(f.Search, &args, "si.mat_code", "si.item_name", matSearchNames("si.mat_code")))
 	}
 	whereStr := strings.Join(where, " AND ")
 	join := `FROM stock_transaction t JOIN stock_item si ON si.id = t.item_id LEFT JOIN users u ON u.id = t.created_by`

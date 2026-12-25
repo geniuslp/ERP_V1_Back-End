@@ -130,6 +130,8 @@ type ProjectFull struct {
 	ProjectTier           *int16     `json:"project_tier"` // 1-5 from the project value (DB-generated); null when no value/contract amount
 	VOAmount              float64    `json:"vo_amount"` // "มูลค่า VO" — separate from budget_amount, never summed with it
 	CostAmount            float64    `json:"cost_amount"`
+	BudgetCurrency        string     `json:"budget_currency"` // THB | USD
+	CostCurrency          string     `json:"cost_currency"`
 	SpentAmount           float64    `json:"spent_amount"`
 	PaidAmount            float64    `json:"paid_amount"`
 	RemainingAmount       float64    `json:"remaining_amount"`
@@ -234,6 +236,8 @@ type CreateProjectReq struct {
 	BudgetAmount          *AmountInput `json:"budget_amount"` // optional; blank/null -> 0; forced to 0 for VO
 	VOAmount              *AmountInput `json:"vo_amount"`     // optional; blank/null -> 0; forced to 0 for NEW
 	CostAmount            *AmountInput `json:"cost_amount"`   // optional; blank/null -> 0
+	BudgetCurrency        *string  `json:"budget_currency" validate:"omitempty,oneof=THB USD"` // omitted -> THB on create, kept on update
+	CostCurrency          *string  `json:"cost_currency" validate:"omitempty,oneof=THB USD"`
 	ConsultantName        *string  `json:"consultant_name,omitempty"`
 	ConsultantPhone       *string  `json:"consultant_phone,omitempty"` // freeform, no validation
 	StartDate             *string  `json:"start_date,omitempty"`
@@ -258,6 +262,8 @@ type UpdateProjectReq struct {
 	BudgetAmount          *AmountInput `json:"budget_amount"` // optional; blank/null -> 0; forced to 0 for VO
 	VOAmount              *AmountInput `json:"vo_amount"`     // optional; blank/null -> 0; forced to 0 for NEW
 	CostAmount            *AmountInput `json:"cost_amount"`   // optional; blank/null -> 0
+	BudgetCurrency        *string  `json:"budget_currency" validate:"omitempty,oneof=THB USD"` // omitted -> THB on create, kept on update
+	CostCurrency          *string  `json:"cost_currency" validate:"omitempty,oneof=THB USD"`
 	ConsultantName        *string  `json:"consultant_name,omitempty"`
 	ConsultantPhone       *string  `json:"consultant_phone,omitempty"` // freeform, no validation
 	StartDate             *string  `json:"start_date,omitempty"`       // "YYYY-MM-DD" — pgx casts to date automatically

@@ -72,6 +72,9 @@ definitions:
     properties:
       budget_amount:
         type: number
+      budget_currency:
+        description: THB | USD
+        type: string
       consultant_name:
         type: string
       consultant_phone:
@@ -79,6 +82,8 @@ definitions:
         type: string
       cost_amount:
         type: number
+      cost_currency:
+        type: string
       created_at:
         type: string
       created_by:
@@ -1420,6 +1425,12 @@ definitions:
       budget_amount:
         description: optional; blank/null -> 0; forced to 0 for VO
         type: number
+      budget_currency:
+        description: omitted -> THB on create, kept on update
+        enum:
+        - THB
+        - USD
+        type: string
       consultant_name:
         type: string
       consultant_phone:
@@ -1428,6 +1439,11 @@ definitions:
       cost_amount:
         description: optional; blank/null -> 0
         type: number
+      cost_currency:
+        enum:
+        - THB
+        - USD
+        type: string
       customer_id:
         description: FK -> customer.cus_id — new dropdown-selected "เจ้าของโครงการ"
         type: integer
@@ -3139,6 +3155,12 @@ definitions:
       budget_amount:
         description: optional; blank/null -> 0; forced to 0 for VO
         type: number
+      budget_currency:
+        description: omitted -> THB on create, kept on update
+        enum:
+        - THB
+        - USD
+        type: string
       consultant_name:
         type: string
       consultant_phone:
@@ -3147,6 +3169,11 @@ definitions:
       cost_amount:
         description: optional; blank/null -> 0
         type: number
+      cost_currency:
+        enum:
+        - THB
+        - USD
+        type: string
       customer_id:
         description: FK -> customer.cus_id — new dropdown-selected "เจ้าของโครงการ"
         type: integer

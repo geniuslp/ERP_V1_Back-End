@@ -389,6 +389,14 @@ func (h *PRHandler) createPRTx(ctx context.Context, req models.CreatePRRequest, 
 		if req.ProjectCode != nil && *req.ProjectCode != "" && *req.ProjectCode != mpProject {
 			return 0, "", fiber.NewError(fiber.StatusBadRequest, "Memo PD ที่อ้างอิงอยู่คนละโครงการกับ PR")
 		}
+		// one rejected item holds the whole document until the production manager removes it
+		var rejected bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM memo_pd_item WHERE memo_pd_id = $1 AND rejected_at IS NOT NULL)`, *req.MemoPDID).Scan(&rejected); err != nil {
+			return 0, "", err
+		}
+		if rejected {
+			return 0, "", fiber.NewError(fiber.StatusBadRequest, "Memo PD นี้มีรายการที่ถูก Reject รอผู้จัดการฝ่ายผลิตพิจารณา จึงยังเปิด PR ไม่ได้")
+		}
 	}
 
 	// 1. Insert PR header

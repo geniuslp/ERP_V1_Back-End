@@ -375,9 +375,11 @@ func queryLinkedWarehouseStock(ctx context.Context, db *pgxpool.Pool, whCode str
 		args = append(args, matNameID)
 		where += fmt.Sprintf(" AND mc.mat_name_id = $%d", len(args))
 	}
+	order := "si.mat_code"
 	if search != "" {
-		args = append(args, "%"+search+"%")
-		where += fmt.Sprintf(" AND (si.mat_code ILIKE $%d OR mn.mat_name ILIKE $%d OR sp.spec_description ILIKE $%d OR si.item_name ILIKE $%d)", len(args), len(args), len(args), len(args))
+		cols := []string{"mn.mat_name", "sp.spec_description", "br.brand_name", "si.item_name"}
+		where += " AND " + matSearchSQL(search, &args, "si.mat_code", cols...)
+		order = matSearchRank(search, &args, "si.mat_code", cols...) + ", si.mat_code"
 	}
 	rows, err := db.Query(ctx, `
 		SELECT si.id, si.mat_code,
@@ -400,7 +402,7 @@ func queryLinkedWarehouseStock(ctx context.Context, db *pgxpool.Pool, whCode str
 		LEFT JOIN brand br ON br.id = mc.brand_id
 		LEFT JOIN unit u       ON u.id = mc.unit_id
 		`+where+`
-		ORDER BY si.mat_code`, args...)
+		ORDER BY `+order, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -586,9 +588,11 @@ func (h *IcProjectMovementHandler) availableMaterials(c *fiber.Ctx, projectCode,
 		args = append(args, v)
 		where += fmt.Sprintf(" AND mc.mat_name_id = $%d", len(args))
 	}
+	order := "ici.mat_code"
 	if q := strings.TrimSpace(c.Query("q")); q != "" {
-		args = append(args, "%"+q+"%")
-		where += fmt.Sprintf(" AND (ici.mat_code ILIKE $%d OR mn.mat_name ILIKE $%d OR sp.spec_description ILIKE $%d)", len(args), len(args), len(args))
+		cols := []string{"mn.mat_name", "sp.spec_description", "br.brand_name"}
+		where += " AND " + matSearchSQL(q, &args, "ici.mat_code", cols...)
+		order = matSearchRank(q, &args, "ici.mat_code", cols...) + ", ici.mat_code"
 	}
 
 	rows, err := h.db.Query(context.Background(), `
@@ -611,7 +615,7 @@ func (h *IcProjectMovementHandler) availableMaterials(c *fiber.Ctx, projectCode,
 		JOIN cost_group cg         ON cg.id = csg.group_id
 		JOIN cost_job cj           ON cj.id = cg.job_id
 		JOIN cost_subject csub     ON csub.id = cj.subject_id`+where+`
-		ORDER BY ici.mat_code`, args...)
+		ORDER BY `+order, args...)
 	if err != nil {
 		return fiber.NewError(fiber.StatusInternalServerError, err.Error())
 	}
@@ -1610,9 +1614,8 @@ func queryProjectCostTransactions(ctx context.Context, db queryRower, projectCod
 		i++
 	}
 	if f.Search != "" {
-		where = append(where, fmt.Sprintf("(t.mat_code ILIKE $%d OR mn.mat_name ILIKE $%d)", i, i))
-		args = append(args, "%"+f.Search+"%")
-		i++
+		where = append(where, matSearchSQL(f.Search, &args, "t.mat_code", matSearchNames("t.mat_code")))
+		i = len(args) + 1
 	}
 	whereClause := strings.Join(where, " AND ")
 
@@ -1936,10 +1939,7 @@ func (h *IcProjectMovementHandler) ListProjectStock(c *fiber.Ctx) error {
 		where = append(where, sqlJobCostMatch(len(args)))
 	}
 	if search != "" {
-		args = append(args, "%"+search+"%")
-		where = append(where, fmt.Sprintf(
-			"(ici.mat_code ILIKE $%[1]d OR NULLIF(TRIM(CONCAT_WS(' ', NULLIF(TRIM(mn.mat_name), ''), NULLIF(TRIM(sp.spec_description), ''), NULLIF(REGEXP_REPLACE(TRIM(br.brand_name), '^-+$', ''), ''))), '') ILIKE $%[1]d)",
-			len(args)))
+		where = append(where, matSearchSQL(search, &args, "ici.mat_code", "mn.mat_name", "sp.spec_description", "br.brand_name"))
 	}
 
 	rows, err := h.db.Query(context.Background(), fmt.Sprintf(`

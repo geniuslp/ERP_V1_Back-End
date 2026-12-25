@@ -141,15 +141,18 @@ func (h *AssetHandler) Categories(c *fiber.Ctx) error {
 // Materials  GET /asset/materials?search=  — small picker source: mat_code / name / unit (max 30 rows).
 func (h *AssetHandler) Materials(c *fiber.Ctx) error {
 	search := strings.TrimSpace(c.Query("search"))
+	args := []any{}
+	cond := matSearchSQL(search, &args, "mc.mat_code", assetMatNameSQL)
+	order := matSearchRank(search, &args, "mc.mat_code", assetMatNameSQL)
 	rows, err := h.db.Query(context.Background(), `
 		SELECT mc.mat_code, `+assetMatNameSQL+`, u.unit_name
 		FROM material_code mc
 		JOIN mat_name mn ON mn.id = mc.mat_name_id
 		LEFT JOIN spec_size ss ON ss.id = mc.spec_id
 		LEFT JOIN unit u ON u.id = mc.unit_id
-		WHERE $1 = '' OR mc.mat_code ILIKE '%' || $1 || '%' OR `+assetMatNameSQL+` ILIKE '%' || $1 || '%'
-		ORDER BY mc.mat_code
-		LIMIT 30`, search)
+		WHERE `+cond+`
+		ORDER BY `+order+`, mc.mat_code
+		LIMIT 30`, args...)
 	if err != nil {
 		return err
 	}
