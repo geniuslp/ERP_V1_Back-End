@@ -30,8 +30,8 @@ import (
 // submits it back. Once the Step 4 sheet is printed (check_printed_at) nothing can be changed any more.
 // Items: METAL needs the Net Bom / Scrap block (2) when submitted; the IC block (3: A, B, scrap note) is recorded only after
 // the goods are received; SUPPORT_FITTING carries neither.
-// scrap_pct = (full_weight - net_bom) / net_bom * 100 (full_weight = น้ำหนักเต็ม, migrations 097, 098) is always computed here,
-// never trusted from the client. scrap_qty_plan (Scrap Qty., unit: migration 100) may be typed; when omitted it is full_weight - net_bom.
+// scrap_pct (% เผื่อ) is typed by the user; scrap_qty_plan = net_bom * (1 + scrap_pct / 100), in the Net Bom unit, is always
+// computed here. full_weight (migrations 097, 098) is no longer entered or used; the columns keep old values.
 // Edit rules: see flags. Visibility = the usual project rule plus requester / approver / production Section Head (not drafts).
 type MemoPDHandler struct{ db *pgxpool.Pool }
 
@@ -460,7 +460,7 @@ func (p *memoPDPayload) validateItems(complete bool) error {
 	return nil
 }
 
-// normalise trims one item, forces the SUPPORT_FITTING rule (no Net Bom / Scrap / IC data) and computes scrap_pct (and scrap_qty_plan when omitted).
+// normalise trims one item, forces the SUPPORT_FITTING rule (no Net Bom / Scrap / IC data) and computes scrap_qty_plan.
 func (it *memoPDItem) normalise(lineNo int, submit bool) error {
 	it.LineNo = lineNo
 	it.MatCode, it.MatName, it.Unit = strings.TrimSpace(it.MatCode), strings.TrimSpace(it.MatName), strings.TrimSpace(it.Unit)
@@ -516,21 +516,13 @@ func (it *memoPDItem) normalise(lineNo int, submit bool) error {
 	if it.ScrapQtyPlanUnit != nil && *it.ScrapQtyPlanUnit != "kg" && *it.ScrapQtyPlanUnit != "m" {
 		return bad("หน่วย Scrap Qty. ต้องเป็น kg หรือ m")
 	}
-	// scrap_qty_plan may be negative (full_weight < net_bom), so it is not part of the "not negative" check above
-	if it.ScrapQtyPlan != nil && memoPDBad(*it.ScrapQtyPlan) {
-		return bad("Scrap Qty. ไม่ถูกต้อง")
+	if it.ScrapPct != nil && (*it.ScrapPct < 0 || *it.ScrapPct > 100000 || memoPDBad(*it.ScrapPct)) {
+		return bad("% เผื่อ ต้องอยู่ระหว่าง 0 ถึง 100000")
 	}
-	// scrap_qty_plan defaults to full_weight - net_bom; scrap_pct = (full_weight - net_bom) / net_bom x 100 (Net Bom > 0)
-	it.ScrapPct = nil
-	if it.NetBom != nil && it.FullWeight != nil {
-		q := math.Round((*it.FullWeight-*it.NetBom)*10000) / 10000
-		if it.ScrapQtyPlan == nil {
-			it.ScrapQtyPlan = &q
-		}
-		if *it.NetBom > 0 {
-			v := math.Round(q / *it.NetBom * 100 * 10000) / 10000
-			it.ScrapPct = &v
-		}
+	it.ScrapQtyPlan, it.ScrapQtyPlanUnit = nil, nil
+	if it.NetBom != nil && it.ScrapPct != nil {
+		q := math.Round(*it.NetBom*(1+*it.ScrapPct/100)*10000) / 10000
+		it.ScrapQtyPlan, it.ScrapQtyPlanUnit = &q, it.NetBomUnit
 	}
 	// METAL: block 2 is required on submit (block 3 is not: it is recorded after the goods are received).
 	// แผนกที่รับผิดชอบ (dept_code) is NOT checked here: it is validated when the document is approved (approval flow not wired yet).
@@ -540,14 +532,8 @@ func (it *memoPDItem) normalise(lineNo int, submit bool) error {
 			return bad("Metal: กรุณาระบุปริมาณตามแบบ Net Bom")
 		case it.NetBomUnit == nil:
 			return bad("Metal: กรุณาเลือกหน่วย Net Bom")
-		case it.ScrapQtyPlan == nil && it.FullWeight != nil:
-			return bad("Metal: กรุณาระบุ Scrap Qty.")
-		case it.FullWeight == nil:
-			return bad("Metal: กรุณาระบุน้ำหนักเต็ม")
-		case it.FullWeightUnit == nil:
-			return bad("Metal: กรุณาเลือกหน่วยน้ำหนักเต็ม")
-		case it.ScrapQtyPlanUnit == nil:
-			return bad("Metal: กรุณาเลือกหน่วย Scrap Qty.")
+		case it.ScrapPct == nil:
+			return bad("Metal: กรุณาระบุ % เผื่อ")
 		}
 	}
 	return nil
