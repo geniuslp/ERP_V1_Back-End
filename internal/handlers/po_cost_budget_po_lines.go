@@ -27,6 +27,8 @@ type costBudgetPOLine struct {
 	// contractor-log bills, before VAT / WHT, spread over the document's lines by value); a transfer row carries its
 	// amount (cost moves with the transfer). SUM = the cost code's ac_cost on cost-budget-detail.
 	ExpenseAmount float64 `json:"expense_amount"`
+	SupplierName  *string `json:"supplier_name"`   // PO / WO supplier, petty cash: the shop of that line; null for a transfer
+	CreatedByName *string `json:"created_by_name"` // username of whoever created the document
 	Source      string  `json:"source"` // "PO", "WO" (approved work order), "PC" (petty cash) or "TR" (project transfer)
 	// TR rows: po_id / po_no / po_status hold the movement id / TF doc_no / status, project_* is the OTHER
 	// project of the transfer (the source for money coming in, the destination for money going out),
@@ -123,14 +125,14 @@ func (h *POHandler) CostBudgetPOLines(c *fiber.Ctx) error {
 	// rows, one query. src_ord keeps PO first.
 	rows, err := h.db.Query(ctx, `
 		SELECT x.po_id, x.po_no, x.project_code, x.project_name, x.line_no, x.mat_code, x.item_name,
-		       x.quantity, x.unit, x.remarks, x.po_status, x.amount, x.source, x.doc_project_code, x.created_at, x.updated_at, x.updated_by_name, x.expense
+		       x.quantity, x.unit, x.remarks, x.po_status, x.amount, x.source, x.doc_project_code, x.created_at, x.updated_at, x.updated_by_name, x.expense, x.supplier_name, x.created_by_name
 		FROM (
 			SELECT 0 AS src_ord, 'PO' AS source, NULL::text AS doc_project_code, po.id AS po_id, po.po_no, po.project_code, pj.project_name, pol.line_no, pol.mat_code,
 			       COALESCE(
 			           NULLIF(TRIM(CONCAT_WS(' ', mn.mat_name, ss.spec_description)), ''),
 			           NULLIF(TRIM(pol.description), '')
 			       ) AS item_name,
-			       pol.qty_ordered::float8 AS quantity, un.unit_name AS unit, NULLIF(TRIM(pol.remarks), '') AS remarks,
+			       pol.qty_ordered::float8 AS quantity, un.unit_name AS unit, COALESCE(NULLIF(TRIM(pol.remarks), ''), NULLIF(TRIM(po.remarks), '')) AS remarks,
 			       po.status AS po_status,
 			       (pol.qty_ordered * pol.unit_price)::float8 AS amount,
 			       po.created_at AS created_at, po.updated_at AS updated_at,
@@ -139,13 +141,16 @@ func (h *POHandler) CostBudgetPOLines(c *fiber.Ctx) error {
 			            THEN COALESCE(pw.w, 0) * COALESCE((SELECT SUM(bl.amount * `+billSignSQL+`) FROM wo_contractor_log lg JOIN wo_contractor_log_bill b ON b.log_id = lg.id AND b.status = 'SAVED' JOIN wo_contractor_log_bill_line bl ON bl.bill_id = b.id AND bl.line_code IN ('ADV', 'PROGRESS', 'ADV_DEDUCT', 'RETENTION') WHERE lg.po_id = po.id), 0) / pt.tw
 			       WHEN COALESCE((SELECT SUM(l2.qty_received * l2.unit_price) FROM purchase_order_line l2 WHERE l2.po_id = po.id AND l2.status <> 'CANCELLED'), 0) > 0
 			            THEN pol.qty_received * pol.unit_price * COALESCE((SELECT SUM(bl.amount * `+billSignSQL+`) FROM wo_contractor_log lg JOIN wo_contractor_log_bill b ON b.log_id = lg.id AND b.status = 'SAVED' JOIN wo_contractor_log_bill_line bl ON bl.bill_id = b.id AND bl.line_code IN ('ADV', 'PROGRESS', 'ADV_DEDUCT', 'RETENTION') WHERE lg.po_id = po.id), 0) / (SELECT SUM(l2.qty_received * l2.unit_price) FROM purchase_order_line l2 WHERE l2.po_id = po.id AND l2.status <> 'CANCELLED')
-			            ELSE pol.qty_ordered * pol.unit_price * COALESCE((SELECT SUM(bl.amount * `+billSignSQL+`) FROM wo_contractor_log lg JOIN wo_contractor_log_bill b ON b.log_id = lg.id AND b.status = 'SAVED' JOIN wo_contractor_log_bill_line bl ON bl.bill_id = b.id AND bl.line_code IN ('ADV', 'PROGRESS', 'ADV_DEDUCT', 'RETENTION') WHERE lg.po_id = po.id), 0) / NULLIF((SELECT SUM(l2.qty_ordered * l2.unit_price) FROM purchase_order_line l2 WHERE l2.po_id = po.id AND l2.status <> 'CANCELLED'), 0) END)::float8 AS expense
+			            ELSE pol.qty_ordered * pol.unit_price * COALESCE((SELECT SUM(bl.amount * `+billSignSQL+`) FROM wo_contractor_log lg JOIN wo_contractor_log_bill b ON b.log_id = lg.id AND b.status = 'SAVED' JOIN wo_contractor_log_bill_line bl ON bl.bill_id = b.id AND bl.line_code IN ('ADV', 'PROGRESS', 'ADV_DEDUCT', 'RETENTION') WHERE lg.po_id = po.id), 0) / NULLIF((SELECT SUM(l2.qty_ordered * l2.unit_price) FROM purchase_order_line l2 WHERE l2.po_id = po.id AND l2.status <> 'CANCELLED'), 0) END)::float8 AS expense,
+			       NULLIF(TRIM(sup.supplier_name), '') AS supplier_name, cu.username AS created_by_name
 			FROM purchase_order_line pol
 			JOIN purchase_order po ON po.id = pol.po_id
 			LEFT JOIN (`+poPaidLineWeightSQL+`) pw ON pw.po_line_id = pol.id
 			LEFT JOIN (SELECT pf.po_id, SUM(pf.w) AS tw FROM (`+poPaidLineWeightSQL+`) pf GROUP BY pf.po_id) pt ON pt.po_id = po.id
 			LEFT JOIN project pj ON pj.project_code = po.project_code
 			LEFT JOIN users uu ON uu.id = COALESCE(po.updated_by, po.created_by)
+			LEFT JOIN users cu ON cu.id = po.created_by
+			LEFT JOIN supplier sup ON sup.id = po.supplier_id
 			LEFT JOIN material_code mc ON mc.mat_code = pol.mat_code
 			LEFT JOIN mat_name mn ON mn.id = mc.mat_name_id
 			LEFT JOIN spec_size ss ON ss.id = mc.spec_id
@@ -158,17 +163,20 @@ func (h *POHandler) CostBudgetPOLines(c *fiber.Ctx) error {
 			-- APPROVED work orders of this project whose line is charged to this cost code.
 			SELECT 1, 'WO', NULL::text, wo.id, wo.wo_no, wo.project_code, pj.project_name, wol.sort_order, NULL::text,
 			       NULLIF(TRIM(wol.description), ''),
-			       wol.qty::float8, NULL::text, NULLIF(TRIM(wol.remarks), ''),
+			       wol.qty::float8, NULL::text, COALESCE(NULLIF(TRIM(wol.remarks), ''), NULLIF(TRIM(wo.remarks), '')),
 			       wo.status,
 			       (wol.qty * wol.unit_price)::float8,
 			       wo.created_at, wo.updated_at,
 			       COALESCE(NULLIF(TRIM(uu.full_name), ''), uu.username),
-			       (wol.qty * wol.unit_price * COALESCE((SELECT SUM(bl.amount * `+billSignSQL+`) FROM wo_contractor_log lg JOIN wo_contractor_log_bill b ON b.log_id = lg.id AND b.status = 'SAVED' JOIN wo_contractor_log_bill_line bl ON bl.bill_id = b.id AND bl.line_code IN ('ADV', 'PROGRESS', 'ADV_DEDUCT', 'RETENTION') WHERE lg.wo_id = wo.id), 0) / NULLIF((SELECT SUM(l2.qty * l2.unit_price) FROM work_order_line l2 WHERE l2.wo_id = wo.id), 0))::float8
+			       (wol.qty * wol.unit_price * COALESCE((SELECT SUM(bl.amount * `+billSignSQL+`) FROM wo_contractor_log lg JOIN wo_contractor_log_bill b ON b.log_id = lg.id AND b.status = 'SAVED' JOIN wo_contractor_log_bill_line bl ON bl.bill_id = b.id AND bl.line_code IN ('ADV', 'PROGRESS', 'ADV_DEDUCT', 'RETENTION') WHERE lg.wo_id = wo.id), 0) / NULLIF((SELECT SUM(l2.qty * l2.unit_price) FROM work_order_line l2 WHERE l2.wo_id = wo.id), 0))::float8,
+			       COALESCE(NULLIF(TRIM(wo.supplier_name), ''), sup.supplier_name), cu.username
 			FROM work_order_line wol
 			JOIN work_order wo ON wo.id = wol.wo_id AND wo.project_code = $1 AND wo.status = 'APPROVED'
 			`+woLineCostSubgroupJoin()+`
 			LEFT JOIN project pj ON pj.project_code = wo.project_code
 			LEFT JOIN users uu ON uu.id = COALESCE(wo.updated_by, wo.created_by)
+			LEFT JOIN users cu ON cu.id = wo.created_by
+			LEFT JOIN supplier sup ON sup.id = wo.supplier_id
 			WHERE wom.cost_subgroup_id = $2::bigint
 			UNION ALL
 			SELECT 2, 'PC', NULL::text, h.id, h.pc_no, l.project_code, pj.project_name, l.line_no, l.mat_code,
@@ -176,15 +184,18 @@ func (h *POHandler) CostBudgetPOLines(c *fiber.Ctx) error {
 			           NULLIF(TRIM(l.description), ''),
 			           NULLIF(TRIM(CONCAT_WS(' ', mn.mat_name, ss.spec_description)), '')
 			       ),
-			       l.qty::float8, un.unit_name, NULLIF(TRIM(l.remarks), ''),
+			       l.qty::float8, un.unit_name, COALESCE(NULLIF(TRIM(l.remarks), ''), NULLIF(TRIM(h.remarks), '')),
 			       h.status,
 			       `+pcExVatSQL+`::float8,
 			       h.created_at, h.updated_at,
 			       COALESCE(NULLIF(TRIM(uu.full_name), ''), uu.username),
-			       ((`+pcExVatSQL+`) * COALESCE((SELECT SUM(bl.amount * `+billSignSQL+`) FROM wo_contractor_log lg JOIN wo_contractor_log_bill b ON b.log_id = lg.id AND b.status = 'SAVED' JOIN wo_contractor_log_bill_line bl ON bl.bill_id = b.id AND bl.line_code IN ('ADV', 'PROGRESS', 'ADV_DEDUCT', 'RETENTION') WHERE lg.pc_id = h.id), 0) / NULLIF((SELECT SUM(`+pcExVatSQL+`) FROM petty_cash_requisition_line l WHERE l.pc_id = h.id), 0))::float8
+			       ((`+pcExVatSQL+`) * COALESCE((SELECT SUM(bl.amount * `+billSignSQL+`) FROM wo_contractor_log lg JOIN wo_contractor_log_bill b ON b.log_id = lg.id AND b.status = 'SAVED' JOIN wo_contractor_log_bill_line bl ON bl.bill_id = b.id AND bl.line_code IN ('ADV', 'PROGRESS', 'ADV_DEDUCT', 'RETENTION') WHERE lg.pc_id = h.id), 0) / NULLIF((SELECT SUM(`+pcExVatSQL+`) FROM petty_cash_requisition_line l WHERE l.pc_id = h.id), 0))::float8,
+			       COALESCE(NULLIF(TRIM(l.supplier_name), ''), sup.supplier_name), cu.username
 			FROM petty_cash_requisition_line l
 			JOIN petty_cash_requisition h ON h.id = l.pc_id
 			LEFT JOIN users uu ON uu.id = COALESCE(h.updated_by, h.created_by)
+			LEFT JOIN users cu ON cu.id = h.created_by
+			LEFT JOIN supplier sup ON sup.id = l.supplier_id
 			LEFT JOIN project pj ON pj.project_code = l.project_code
 			LEFT JOIN material_code mc ON mc.mat_code = l.mat_code
 			LEFT JOIN mat_name mn ON mn.id = mc.mat_name_id
@@ -206,11 +217,13 @@ func (h *POHandler) CostBudgetPOLines(c *fiber.Ctx) error {
 			       (CASE WHEN l.to_project_code = $1 THEN l.qty ELSE -l.qty END * COALESCE(t.unit_cost, 0))::float8,
 			       m.created_at, m.updated_at,
 			       COALESCE(NULLIF(TRIM(uu.full_name), ''), uu.username),
-			       (CASE WHEN l.to_project_code = $1 THEN l.qty ELSE -l.qty END * COALESCE(t.unit_cost, 0))::float8
+			       (CASE WHEN l.to_project_code = $1 THEN l.qty ELSE -l.qty END * COALESCE(t.unit_cost, 0))::float8,
+			       NULL::text, cu.username
 			FROM ic_project_movement_line l
 			JOIN ic_project_movement m ON m.id = l.movement_id AND m.doc_type = 'TRANSFER' AND m.status = 'POSTED'
 			JOIN material_code mc ON mc.mat_code = l.mat_code
 			LEFT JOIN users uu ON uu.id = COALESCE(m.updated_by, m.created_by)
+			LEFT JOIN users cu ON cu.id = m.created_by
 			LEFT JOIN project sp ON sp.project_code = m.project_code
 			LEFT JOIN project dp ON dp.project_code = l.to_project_code
 			LEFT JOIN mat_name mn ON mn.id = mc.mat_name_id
@@ -234,7 +247,7 @@ func (h *POHandler) CostBudgetPOLines(c *fiber.Ctx) error {
 	for rows.Next() {
 		var l costBudgetPOLine
 		if err := rows.Scan(&l.POID, &l.PONo, &l.ProjectCode, &l.ProjectName, &l.LineNo, &l.MatCode, &l.ItemName,
-			&l.Quantity, &l.Unit, &l.Remarks, &l.POStatus, &l.Amount, &l.Source, &l.DocProjectCode, &l.CreatedAt, &l.UpdatedAt, &l.UpdatedByName, &l.ExpenseAmount); err != nil {
+			&l.Quantity, &l.Unit, &l.Remarks, &l.POStatus, &l.Amount, &l.Source, &l.DocProjectCode, &l.CreatedAt, &l.UpdatedAt, &l.UpdatedByName, &l.ExpenseAmount, &l.SupplierName, &l.CreatedByName); err != nil {
 			log.Printf("cost-budget po-lines scan: %v", err)
 			return fiber.NewError(fiber.StatusInternalServerError, loadErr)
 		}
