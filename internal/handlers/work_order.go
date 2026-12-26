@@ -543,7 +543,8 @@ const workOrderSelectCols = `
 	(SELECT COUNT(*) FROM work_order_edit_log wel WHERE wel.wo_id = wo.id) AS revision_round,
 	wo.updated_by, uu.full_name AS updated_by_name,
 	COALESCE(apru.full_name, evu.full_name) AS approver_name, ev.ev_at, evu.full_name AS approved_by_name,
-	wo.has_penalty, wo.warranty_note, wo.pr_id, prq.pr_no, wo.advance_return_pct`
+	wo.has_penalty, wo.warranty_note, wo.pr_id, prq.pr_no, wo.advance_return_pct,
+	cru.full_name AS created_by_name`
 
 var workOrderJoins = `
 	FROM work_order wo
@@ -552,6 +553,7 @@ var workOrderJoins = `
 	LEFT JOIN users shu ON shu.id = wo.section_head_id
 	LEFT JOIN users au ON au.id = wo.authorized_by
 	LEFT JOIN users uu ON uu.id = wo.updated_by
+	LEFT JOIN users cru ON cru.id = wo.created_by
 	LEFT JOIN users apru ON apru.id = wo.approver_id
 	LEFT JOIN purchase_request prq ON prq.id = wo.pr_id
 	` + approvedEventLateralSQL("WO", "wo", "work_order_status_log", "wo_id") + `
@@ -576,6 +578,7 @@ func scanWorkOrder(row interface{ Scan(dest ...any) error }) (*models.WorkOrder,
 		&w.SupplierID, &w.ProjectNameText, &w.AdvanceDeductAmount, &w.ApproverID, &w.RevisionRound,
 		&w.UpdatedBy, &w.UpdatedByName, &w.ApproverName, &w.ApprovedAt, &w.ApprovedByName,
 		&w.HasPenalty, &w.WarrantyNote, &w.PRID, &w.PRNo, &w.AdvanceReturnPct,
+		&w.CreatedByName,
 	)
 	if err != nil {
 		return nil, err
@@ -658,6 +661,27 @@ func (h *WorkOrderHandler) List(c *fiber.Ctx) error {
 		where = append(where, fmt.Sprintf(
 			"(wo.wo_no ILIKE $%d OR wo.supplier_name ILIKE $%d OR wo.employer_name ILIKE $%d)", i, i, i))
 		args = append(args, "%"+f.Search+"%")
+		i++
+	}
+	if f.WoNo != "" {
+		where = append(where, fmt.Sprintf("wo.wo_no ILIKE $%d", i))
+		args = append(args, "%"+f.WoNo+"%")
+		i++
+	}
+	if f.Supplier != "" {
+		where = append(where, fmt.Sprintf("wo.supplier_name ILIKE $%d", i))
+		args = append(args, "%"+f.Supplier+"%")
+		i++
+	}
+	if f.Project != "" {
+		where = append(where, fmt.Sprintf(
+			"(concat_ws(' ', wo.project_code, p.project_name) ILIKE $%d OR wo.project_name_text ILIKE $%d OR wo.project_scope_text ILIKE $%d)", i, i, i))
+		args = append(args, "%"+f.Project+"%")
+		i++
+	}
+	if f.JobCode != "" {
+		where = append(where, fmt.Sprintf("$%d = ANY(wo.work_system)", i))
+		args = append(args, f.JobCode)
 		i++
 	}
 	if f.DateFrom != "" {

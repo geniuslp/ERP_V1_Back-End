@@ -1719,6 +1719,7 @@ type WorkOrder struct {
 	// Print only (GET /work-order/:id): same as PO's print-data — the creator's username (first signature box) and,
 	// once APPROVED, the approver's signature image / name / approval time (null when not approved or no signature).
 	CreatedByUsername *string             `json:"created_by_username,omitempty"`
+	CreatedByName     *string             `json:"created_by_name"` // list page "Created By"
 	ApprovalSignature *UserSignatureInfo `json:"approval_signature"`
 	EnteredBy               *int64    `json:"entered_by"`
 	EnteredByName           *string   `json:"entered_by_name,omitempty"`
@@ -1867,6 +1868,10 @@ type WorkOrderCostCode struct {
 }
 
 type WorkOrderFilter struct {
+	WoNo        string `query:"wo_no"`
+	Supplier    string `query:"supplier"` // ผู้รับจ้าง name
+	Project     string `query:"project"`  // project code, name or free-text name
+	JobCode     string `query:"job_code"` // one of work_system
 	Status      string `query:"status"`
 	ProjectCode string `query:"project_code"`
 	Search      string `query:"search"`
