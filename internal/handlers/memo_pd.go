@@ -30,7 +30,7 @@ import (
 // submits it back. Once the Step 4 sheet is printed (check_printed_at) nothing can be changed any more.
 // Items: METAL needs the Net Bom / Scrap block (2) when submitted; the IC block (3: A, B, scrap note) is recorded only after
 // the goods are received; SUPPORT_FITTING carries neither.
-// scrap_pct (% เผื่อ) is typed by the user; scrap_qty_plan = net_bom * (1 + scrap_pct / 100), in the Net Bom unit, is always
+// scrap_pct (% เผื่อ) is typed by the user; scrap_qty_plan = net_bom * scrap_pct / 100, in the Net Bom unit, is always
 // computed here. full_weight (migrations 097, 098) is no longer entered or used; the columns keep old values.
 // Edit rules: see flags. Visibility = the usual project rule plus requester / approver / production Section Head (not drafts).
 type MemoPDHandler struct{ db *pgxpool.Pool }
@@ -521,7 +521,7 @@ func (it *memoPDItem) normalise(lineNo int, submit bool) error {
 	}
 	it.ScrapQtyPlan, it.ScrapQtyPlanUnit = nil, nil
 	if it.NetBom != nil && it.ScrapPct != nil {
-		q := math.Round(*it.NetBom*(1+*it.ScrapPct/100)*10000) / 10000
+		q := math.Round(*it.NetBom**it.ScrapPct/100*10000) / 10000
 		it.ScrapQtyPlan, it.ScrapQtyPlanUnit = &q, it.NetBomUnit
 	}
 	// METAL: block 2 is required on submit (block 3 is not: it is recorded after the goods are received).
