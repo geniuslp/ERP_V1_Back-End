@@ -544,7 +544,7 @@ const workOrderSelectCols = `
 	wo.updated_by, uu.full_name AS updated_by_name,
 	COALESCE(apru.full_name, evu.full_name) AS approver_name, ev.ev_at, evu.full_name AS approved_by_name,
 	wo.has_penalty, wo.warranty_note, wo.pr_id, prq.pr_no, wo.advance_return_pct,
-	cru.full_name AS created_by_name`
+	cru.username AS created_by_name, evu.username AS approved_by_username`
 
 var workOrderJoins = `
 	FROM work_order wo
@@ -578,7 +578,7 @@ func scanWorkOrder(row interface{ Scan(dest ...any) error }) (*models.WorkOrder,
 		&w.SupplierID, &w.ProjectNameText, &w.AdvanceDeductAmount, &w.ApproverID, &w.RevisionRound,
 		&w.UpdatedBy, &w.UpdatedByName, &w.ApproverName, &w.ApprovedAt, &w.ApprovedByName,
 		&w.HasPenalty, &w.WarrantyNote, &w.PRID, &w.PRNo, &w.AdvanceReturnPct,
-		&w.CreatedByName,
+		&w.CreatedByName, &w.ApprovedByUsername,
 	)
 	if err != nil {
 		return nil, err
