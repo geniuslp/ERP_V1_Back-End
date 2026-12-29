@@ -1708,6 +1708,7 @@ type WorkOrder struct {
 	DurationDays            *int      `json:"duration_days"`
 	EndDate                 *string   `json:"end_date"`
 	PenaltyPctPerDay        float64   `json:"penalty_pct_per_day"`
+	PenaltyUnit             string    `json:"penalty_unit"` // DAY | MONTH | CONTRACT
 	WarrantyYears           int       `json:"warranty_years"`
 	WarrantyMonths          int       `json:"warranty_months"` // 0-11, on top of the years
 	HasPenalty              bool      `json:"has_penalty"`   // 8.1 เบี้ยปรับ มี/ไม่มี (fixed 1.00% of contract value per day)
@@ -1791,6 +1792,7 @@ type CreateWorkOrderRequest struct {
 	DurationDays        *int     `json:"duration_days"`
 	EndDate             *string  `json:"end_date"`
 	PenaltyPctPerDay    *float64 `json:"penalty_pct_per_day"`
+	PenaltyUnit         *string  `json:"penalty_unit"` // omitted keeps the stored value
 	WarrantyYears       *int     `json:"warranty_years"`
 	WarrantyMonths      *int     `json:"warranty_months"` // omitted keeps the stored value
 	HasPenalty          *bool    `json:"has_penalty"`   // omitted on PUT keeps the stored value
