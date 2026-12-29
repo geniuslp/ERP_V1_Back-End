@@ -1709,6 +1709,7 @@ type WorkOrder struct {
 	EndDate                 *string   `json:"end_date"`
 	PenaltyPctPerDay        float64   `json:"penalty_pct_per_day"`
 	WarrantyYears           int       `json:"warranty_years"`
+	WarrantyMonths          int       `json:"warranty_months"` // 0-11, on top of the years
 	HasPenalty              bool      `json:"has_penalty"`   // 8.1 เบี้ยปรับ มี/ไม่มี (fixed 1.00% of contract value per day)
 	WarrantyNote            *string   `json:"warranty_note"` // 8.2 ประกันผลงาน (free text)
 	PRID                    *int64    `json:"pr_id"`         // PR this WO was created from (null = none)
@@ -1791,6 +1792,7 @@ type CreateWorkOrderRequest struct {
 	EndDate             *string  `json:"end_date"`
 	PenaltyPctPerDay    *float64 `json:"penalty_pct_per_day"`
 	WarrantyYears       *int     `json:"warranty_years"`
+	WarrantyMonths      *int     `json:"warranty_months"` // omitted keeps the stored value
 	HasPenalty          *bool    `json:"has_penalty"`   // omitted on PUT keeps the stored value
 	WarrantyNote        *string  `json:"warranty_note"`
 	// PRID links the WO to an approved PR (pr_type PO_WO / WO_ONLY). Update: omitted/null keeps the stored link, 0 clears it.

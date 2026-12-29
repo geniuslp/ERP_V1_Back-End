@@ -358,7 +358,7 @@ func (h *WorkOrderHandler) Create(c *fiber.Ctx) error {
 			total_amount, discount_amount, vat_amount, wht_amount, net_amount,
 			project_name_text, subcontractor_signed_name, advance_deduct_amount, approver_id,
 			has_penalty, warranty_note, pr_id, advance_return_pct,
-			special_discount_amount,
+			special_discount_amount, warranty_months,
 			created_by, updated_by
 		) VALUES (
 			$1,$2,$3,$4,$5,
@@ -373,7 +373,7 @@ func (h *WorkOrderHandler) Create(c *fiber.Ctx) error {
 			$38,$39,$40,$41,$42,
 			$43,$44,COALESCE($45,0),$46,
 			COALESCE($47,false),$48,NULLIF($49::bigint,0), COALESCE($50,0),
-			$51,
+			$51, COALESCE($52,0),
 			$30,$30
 		) RETURNING id`,
 		woNo, woDate, req.EmployerName, req.ProjectCode, req.ProjectScopeText,
@@ -388,7 +388,7 @@ func (h *WorkOrderHandler) Create(c *fiber.Ctx) error {
 		totalAmount, discountAmount, vatAmount, whtAmount, netAmount,
 		req.ProjectNameText, req.SubcontractorSignedName, advanceDeductAmount, req.ApproverID,
 		req.HasPenalty, req.WarrantyNote, req.PRID, req.AdvanceReturnPct,
-		specialDiscount,
+		specialDiscount, req.WarrantyMonths,
 	).Scan(&woID)
 	if err != nil {
 		return fiber.NewError(fiber.StatusInternalServerError, "insert error: "+err.Error())
@@ -533,7 +533,7 @@ const workOrderSelectCols = `
 	wo.advance_pct, wo.advance_amount, wo.progress_payment_note,
 	wo.retention_pct, wo.advance_deduct_pct, wo.other_deduction_note,
 	TO_CHAR(wo.start_date,'YYYY-MM-DD'), wo.duration_days, TO_CHAR(wo.end_date,'YYYY-MM-DD'),
-	wo.penalty_pct_per_day, wo.warranty_years, wo.ref_no, wo.other_terms,
+	wo.penalty_pct_per_day, wo.warranty_years, wo.warranty_months, wo.ref_no, wo.other_terms,
 	wo.status, wo.entered_by, eu.full_name, wo.section_head_id, shu.full_name,
 	wo.authorized_by, au.full_name, wo.subcontractor_signed_name, wo.remarks,
 	wo.created_at, wo.updated_at,
@@ -569,7 +569,7 @@ func scanWorkOrder(row interface{ Scan(dest ...any) error }) (*models.WorkOrder,
 		&w.AdvancePct, &w.AdvanceAmount, &w.ProgressPaymentNote,
 		&w.RetentionPct, &w.AdvanceDeductPct, &w.OtherDeductionNote,
 		&w.StartDate, &w.DurationDays, &w.EndDate,
-		&w.PenaltyPctPerDay, &w.WarrantyYears, &w.RefNo, &w.OtherTerms,
+		&w.PenaltyPctPerDay, &w.WarrantyYears, &w.WarrantyMonths, &w.RefNo, &w.OtherTerms,
 		&w.Status, &w.EnteredBy, &w.EnteredByName, &w.SectionHeadID, &w.SectionHeadName,
 		&w.AuthorizedBy, &w.AuthorizedByName, &w.SubcontractorSignedName, &w.Remarks,
 		&w.CreatedAt, &w.UpdatedAt,
@@ -1307,7 +1307,8 @@ func (h *WorkOrderHandler) update(c *fiber.Ctx, editApproved bool) error {
 			warranty_note = $49,
 			pr_id = CASE WHEN $50::bigint IS NULL THEN pr_id WHEN $50::bigint = 0 THEN NULL ELSE $50::bigint END,
 			advance_return_pct = COALESCE($51, advance_return_pct),
-			special_discount_amount = COALESCE($52, special_discount_amount)
+			special_discount_amount = COALESCE($52, special_discount_amount),
+			warranty_months = COALESCE($53, warranty_months)
 		WHERE id = $43`,
 		woDate, req.EmployerName, req.ProjectCode, req.ProjectScopeText,
 		req.SupplierID, req.SupplierName, req.ContactPerson, req.SupplierAddress, req.SupplierPhone,
@@ -1321,7 +1322,7 @@ func (h *WorkOrderHandler) update(c *fiber.Ctx, editApproved bool) error {
 		newStatus, claims.UserID, id,
 		req.ProjectNameText, req.SubcontractorSignedName, req.AdvanceDeductAmount, req.ApproverID,
 		req.HasPenalty, req.WarrantyNote, req.PRID, req.AdvanceReturnPct,
-		specialDiscount,
+		specialDiscount, req.WarrantyMonths,
 	); err != nil {
 		return fiber.NewError(fiber.StatusInternalServerError, "update error: "+err.Error())
 	}
