@@ -201,14 +201,12 @@ func (h *MasterHandler) ListMaterials(c *fiber.Ctx) error {
 	idx := 1
 
 	if q != "" {
-		where = append(where, fmt.Sprintf("(mn.mat_name ILIKE $%d OR mc.mat_code ILIKE $%d)", idx, idx))
-		args = append(args, "%"+q+"%")
-		idx++
+		where = append(where, matSearchSQL(q, &args, "mc.mat_code", "mn.mat_name", "ss.spec_description", "br.brand_name"))
+		idx = len(args) + 1
 	}
 	if search != "" {
-		where = append(where, fmt.Sprintf("(mc.mat_code ILIKE $%d OR mn.mat_name ILIKE $%d OR ss.spec_description ILIKE $%d)", idx, idx, idx))
-		args = append(args, "%"+search+"%")
-		idx++
+		where = append(where, matSearchSQL(search, &args, "mc.mat_code", "mn.mat_name", "ss.spec_description", "br.brand_name"))
+		idx = len(args) + 1
 	}
 	if group != "" {
 		where = append(where, fmt.Sprintf("mg.group_code = $%d", idx))
@@ -229,12 +227,14 @@ func (h *MasterHandler) ListMaterials(c *fiber.Ctx) error {
 	var total int64
 	h.db.QueryRow(context.Background(), fmt.Sprintf(`SELECT COUNT(*) %s WHERE %s`, fromJoin, whereStr), args...).Scan(&total)
 
+	order := matSearchRank(strings.TrimSpace(q+" "+search), &args, "mc.mat_code", "mn.mat_name", "ss.spec_description", "br.brand_name")
+	idx = len(args) + 1
 	args = append(args, size, offset)
 	rows, err := h.db.Query(context.Background(),
 		fmt.Sprintf(`SELECT mc.mat_code, mg.group_name, sg.subgroup_name, mn.mat_name, NULL::text,
 			ss.spec_description, br.brand_name, u.unit_name, mc.is_active
 			%s WHERE %s
-			ORDER BY mc.mat_code LIMIT $%d OFFSET $%d`, fromJoin, whereStr, idx, idx+1), args...)
+			ORDER BY %s, mc.mat_code LIMIT $%d OFFSET $%d`, fromJoin, whereStr, order, idx, idx+1), args...)
 	if err != nil {
 		return err
 	}
@@ -485,6 +485,8 @@ func (h *MasterHandler) SearchMaterials(c *fiber.Ctx) error {
     FROM material_code mc
     JOIN mat_name mn ON mn.id = mc.mat_name_id
     JOIN unit u      ON u.id  = mc.unit_id
+    LEFT JOIN spec_size ss ON ss.id = mc.spec_id
+    LEFT JOIN brand br     ON br.id = mc.brand_id
     LEFT JOIN LATERAL (
         SELECT pol.unit_price AS last_price
         FROM purchase_order_line pol
@@ -502,21 +504,23 @@ func (h *MasterHandler) SearchMaterials(c *fiber.Ctx) error {
     LEFT JOIN cost_subject  csub ON csub.id = cj.subject_id
     %s
     WHERE mc.is_active = true
-      AND (mc.mat_code ILIKE '%%' || $1 || '%%'
-           OR mn.mat_name ILIKE '%%' || $1 || '%%')
+      AND %s
       %s
     ORDER BY
-        (mc.mat_code ILIKE $1 || '%%') DESC,
+        %s,
         mn.mat_name ASC
-    LIMIT $2`
+    LIMIT $1`
 
 	var (
 		rows pgx.Rows
 		err  error
 	)
 	if warehouseCode == "" {
-		query := fmt.Sprintf(baseQuery, "", "", "")
-		rows, err = h.db.Query(context.Background(), query, q, limit)
+		args := []any{limit}
+		cond := matSearchSQL(q, &args, "mc.mat_code", "mn.mat_name", "ss.spec_description", "br.brand_name")
+		order := matSearchRank(q, &args, "mc.mat_code", "mn.mat_name", "ss.spec_description", "br.brand_name")
+		query := fmt.Sprintf(baseQuery, "", "", cond, "", order)
+		rows, err = h.db.Query(context.Background(), query, args...)
 	} else {
 		// INNER JOIN stock_item -> stock_inventory scoped to warehouse_code — only materials
 		// with actual stock AT THAT WAREHOUSE are returned, per requisition's hard requirement
@@ -524,11 +528,14 @@ func (h *MasterHandler) SearchMaterials(c *fiber.Ctx) error {
 		// stock_item.qty (the system-wide rollup total) here: unlike the PO detail page, this
 		// picker's whole purpose is to show/filter by one specific warehouse's real quantity,
 		// so it needs stock_inventory's per-location qty_on_hand, not the cross-warehouse sum.
+		args := []any{limit, warehouseCode}
+		cond := matSearchSQL(q, &args, "mc.mat_code", "mn.mat_name", "ss.spec_description", "br.brand_name")
+		order := matSearchRank(q, &args, "mc.mat_code", "mn.mat_name", "ss.spec_description", "br.brand_name")
 		query := fmt.Sprintf(baseQuery,
 			", si.qty_on_hand AS qty_on_hand",
-			"JOIN stock_item sitem ON sitem.mat_code = mc.mat_code JOIN stock_inventory si ON si.item_id = sitem.id AND si.warehouse_code = $3",
-			"")
-		rows, err = h.db.Query(context.Background(), query, q, limit, warehouseCode)
+			"JOIN stock_item sitem ON sitem.mat_code = mc.mat_code JOIN stock_inventory si ON si.item_id = sitem.id AND si.warehouse_code = $2",
+			cond, "", order)
+		rows, err = h.db.Query(context.Background(), query, args...)
 	}
 	if err != nil {
 		return fiber.NewError(fiber.StatusInternalServerError, "query error: "+err.Error())
@@ -622,11 +629,8 @@ func (h *MasterHandler) GetAllMaterial(c *fiber.Ctx) error {
 	}
 
 	if q != "" {
-		conditions = append(conditions, fmt.Sprintf(
-			`(mc.mat_code ILIKE '%%'||$%[1]d||'%%' OR mn.mat_name ILIKE '%%'||$%[1]d||'%%' OR ss.spec_description ILIKE '%%'||$%[1]d||'%%' OR b.brand_name ILIKE '%%'||$%[1]d||'%%')`,
-			idx))
-		args = append(args, q)
-		idx++
+		conditions = append(conditions, matSearchSQL(q, &args, "mc.mat_code", "mn.mat_name", "ss.spec_description", "b.brand_name"))
+		idx = len(args) + 1
 	}
 	if groupID > 0 {
 		conditions = append(conditions, fmt.Sprintf("mc.group_id = $%d", idx))
@@ -2474,4 +2478,80 @@ func min(a, b int) int {
 		return a
 	}
 	return b
+}
+
+// ---- free-text material search --------------------------------------------------------------------------------------------
+// Every word typed must be found somewhere in the given columns, in any order ("ดำ เหล็ก" finds "เหล็กดำ"); spaces are ignored
+// and the kg spellings (kg, kg., กก., กิโล) are one; a number matches as a whole number ("2.22" does not find "22.22").
+
+var (
+	matSearchKgRe    = regexp.MustCompile(`([0-9])\s*(?:กก\.?|กิโลกรัม|กิโล|kgs?\.?)`)
+	matSearchThaiNum = regexp.MustCompile(`([ก-๙])([0-9])`)
+	matSearchNumber  = regexp.MustCompile(`^[0-9]+(\.[0-9]+)?(kg)?$`)
+)
+
+// matSearchNames: the master name / spec / brand of the material in codeCol, for queries that do not join them.
+func matSearchNames(codeCol string) string {
+	return `(SELECT concat_ws(' ', smn.mat_name, sss.spec_description, sbr.brand_name) FROM material_code smc
+		LEFT JOIN mat_name smn ON smn.id = smc.mat_name_id LEFT JOIN spec_size sss ON sss.id = smc.spec_id
+		LEFT JOIN brand sbr ON sbr.id = smc.brand_id WHERE smc.mat_code = ` + codeCol + ` LIMIT 1)`
+}
+
+func matSearchWords(search string) []string {
+	q := matSearchKgRe.ReplaceAllString(strings.ToLower(search), "${1}kg")
+	q = matSearchThaiNum.ReplaceAllString(q, "$1 $2")
+	var out []string
+	for _, w := range strings.Fields(q) {
+		if w != "ขนาด" && w != "size" { // filler words people type before a size
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+func matSearchHaystack(codeCol string, textCols []string) string {
+	return `regexp_replace(lower(concat_ws(' ', ` + codeCol + `, ` + strings.Join(textCols, ", ") +
+		`)), '([0-9]) *(กก\\.?|กิโลกรัม|กิโล|kgs?\\.?)', '\\1kg', 'g')`
+}
+
+// matSearchSQL returns the WHERE condition of a material search and appends its parameters to args.
+func matSearchSQL(search string, args *[]any, codeCol string, textCols ...string) string {
+	hay := matSearchHaystack(codeCol, textCols)
+	conds := []string{}
+	param := func(v string) string {
+		*args = append(*args, v)
+		return fmt.Sprintf("$%d::text", len(*args))
+	}
+	for _, w := range matSearchWords(search) {
+		if !matSearchNumber.MatchString(w) {
+			conds = append(conds, "strpos(replace("+hay+", ' ', ''), "+param(w)+") > 0")
+			continue
+		}
+		pattern := `(^|[^0-9.]|(^|[^0-9])\\.)` + regexp.QuoteMeta(w) // not inside a longer number
+		if !strings.HasSuffix(w, "kg") {
+			pattern += `([^0-9]|$)`
+		}
+		cond := hay + " ~ " + param(pattern)
+		if len(w) >= 4 { // a piece of a material code
+			cond = "(" + cond + " OR strpos(lower(" + codeCol + "), " + param(w) + ") > 0)"
+		}
+		conds = append(conds, cond)
+	}
+	if len(conds) == 0 {
+		return "TRUE"
+	}
+	return "(" + strings.Join(conds, " AND ") + ")"
+}
+
+// matSearchRank returns ORDER BY keys that put the closest matches first: the exact code, a code prefix, then the whole
+// phrase. It appends its parameters to args, so call it after any COUNT query that shares them.
+func matSearchRank(search string, args *[]any, codeCol string, textCols ...string) string {
+	q := strings.Join(matSearchWords(search), "")
+	if q == "" {
+		return "1"
+	}
+	*args = append(*args, q)
+	p := fmt.Sprintf("$%d::text", len(*args))
+	return "(lower(" + codeCol + ") = " + p + ") DESC, (strpos(lower(" + codeCol + "), " + p + ") = 1) DESC, (strpos(replace(" +
+		matSearchHaystack(codeCol, textCols) + ", ' ', ''), " + p + ") > 0) DESC"
 }

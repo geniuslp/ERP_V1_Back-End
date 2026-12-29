@@ -18396,6 +18396,10 @@ const docTemplate = `{
                 "budget_amount": {
                     "type": "number"
                 },
+                "budget_currency": {
+                    "description": "THB | USD",
+                    "type": "string"
+                },
                 "consultant_name": {
                     "type": "string"
                 },
@@ -18405,6 +18409,9 @@ const docTemplate = `{
                 },
                 "cost_amount": {
                     "type": "number"
+                },
+                "cost_currency": {
+                    "type": "string"
                 },
                 "created_at": {
                     "type": "string"
@@ -20313,6 +20320,14 @@ const docTemplate = `{
                     "description": "optional; blank/null -\u003e 0; forced to 0 for VO",
                     "type": "number"
                 },
+                "budget_currency": {
+                    "description": "omitted -\u003e THB on create, kept on update",
+                    "type": "string",
+                    "enum": [
+                        "THB",
+                        "USD"
+                    ]
+                },
                 "consultant_name": {
                     "type": "string"
                 },
@@ -20323,6 +20338,13 @@ const docTemplate = `{
                 "cost_amount": {
                     "description": "optional; blank/null -\u003e 0",
                     "type": "number"
+                },
+                "cost_currency": {
+                    "type": "string",
+                    "enum": [
+                        "THB",
+                        "USD"
+                    ]
                 },
                 "customer_id": {
                     "description": "FK -\u003e customer.cus_id — new dropdown-selected \"เจ้าของโครงการ\"",
@@ -22766,6 +22788,14 @@ const docTemplate = `{
                     "description": "optional; blank/null -\u003e 0; forced to 0 for VO",
                     "type": "number"
                 },
+                "budget_currency": {
+                    "description": "omitted -\u003e THB on create, kept on update",
+                    "type": "string",
+                    "enum": [
+                        "THB",
+                        "USD"
+                    ]
+                },
                 "consultant_name": {
                     "type": "string"
                 },
@@ -22776,6 +22806,13 @@ const docTemplate = `{
                 "cost_amount": {
                     "description": "optional; blank/null -\u003e 0",
                     "type": "number"
+                },
+                "cost_currency": {
+                    "type": "string",
+                    "enum": [
+                        "THB",
+                        "USD"
+                    ]
                 },
                 "customer_id": {
                     "description": "FK -\u003e customer.cus_id — new dropdown-selected \"เจ้าของโครงการ\"",
