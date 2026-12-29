@@ -333,8 +333,7 @@ func (h *SupplierHandler) BulkCreateSupplier(c *fiber.Ctx) error {
 	results := make([]models.BulkInsertSupplierResultLine, 0, len(body.Items))
 	var importedCount, duplicateCount int
 	for i, item := range body.Items {
-		// DB CHECK constraint supplier_currency_check only allows 'BH'/'US' — same default
-		// as BulkInsertSupplier below, kept in sync so both endpoints behave identically.
+		// Blank currency means baht — same default as BulkInsertSupplier below.
 		currency := "BH"
 		if item.Currency != nil && *item.Currency != "" {
 			currency = *item.Currency
@@ -504,9 +503,7 @@ func (h *SupplierHandler) BulkInsertSupplier(c *fiber.Ctx) error {
 	results := make([]models.BulkInsertSupplierResultLine, 0, len(req.Suppliers))
 	var importedCount, duplicateCount int
 	for i, s := range req.Suppliers {
-		// DB CHECK constraint supplier_currency_check only allows 'BH'/'US' — despite
-		// database.md documenting a 'THB' default, that value would violate the live
-		// constraint. 'BH' matches every existing supplier row and the real schema.
+		// Blank currency means baht: 'BH' matches the column default and every existing row.
 		currency := "BH"
 		if s.Currency != nil && *s.Currency != "" {
 			currency = *s.Currency
