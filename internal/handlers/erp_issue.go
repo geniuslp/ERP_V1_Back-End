@@ -318,12 +318,17 @@ type erpIssueFile struct {
 // erpIssueFormFiles validates the multipart "files" field (type, size, name, count) before anything is written.
 // A request that is not multipart simply has no files.
 func erpIssueFormFiles(c *fiber.Ctx) ([]erpIssueFile, error) {
+	return erpIssueFormFilesField(c, "files")
+}
+
+// erpIssueFormFilesField is erpIssueFormFiles for another multipart field (same type / size / count rules).
+func erpIssueFormFilesField(c *fiber.Ctx, field string) ([]erpIssueFile, error) {
 	var files []erpIssueFile
 	form, err := c.MultipartForm()
 	if err != nil || form == nil {
 		return nil, nil
 	}
-	for _, fh := range form.File["files"] {
+	for _, fh := range form.File[field] {
 		name := strings.TrimSpace(filepath.Base(strings.ReplaceAll(fh.Filename, "\\", "/")))
 		ext := strings.ToLower(filepath.Ext(name))
 		mt, ok := erpIssueAttachmentTypes[ext]

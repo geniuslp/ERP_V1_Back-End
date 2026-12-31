@@ -97,6 +97,7 @@ type memoPDAttachment struct {
 	FileSize   *int64    `json:"file_size"`
 	FileType   *string   `json:"file_type"`
 	UploadedAt time.Time `json:"uploaded_at"`
+	Section    string    `json:"section"` // GENERAL = manager (tab 1), ITEMS = Section Head (tab 2)
 }
 
 type memoPD struct {
@@ -296,14 +297,14 @@ func (h *MemoPDHandler) load(ctx context.Context, id, userID int64) (*memoPD, er
 	rows.Close()
 	m.Attachments = []memoPDAttachment{}
 	rows, err = h.db.Query(ctx, `
-		SELECT id, file_name, file_path, file_size, file_type, uploaded_at
+		SELECT id, file_name, file_path, file_size, file_type, uploaded_at, section
 		FROM memo_pd_attachment WHERE memo_pd_id = $1 ORDER BY id`, id)
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
 		var a memoPDAttachment
-		if err := rows.Scan(&a.ID, &a.FileName, &a.FilePath, &a.FileSize, &a.FileType, &a.UploadedAt); err != nil {
+		if err := rows.Scan(&a.ID, &a.FileName, &a.FilePath, &a.FileSize, &a.FileType, &a.UploadedAt, &a.Section); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -372,20 +373,25 @@ type memoPDPayload struct {
 	RemoveAttachmentIDs []int64      `json:"remove_attachment_ids"` // update only
 }
 
-func memoPDParse(c *fiber.Ctx) (*memoPDPayload, []erpIssueFile, error) {
+// memoPDParse: "files" = the manager's attachments (GENERAL), "item_files" = the Section Head's (ITEMS).
+func memoPDParse(c *fiber.Ctx) (*memoPDPayload, []erpIssueFile, []erpIssueFile, error) {
 	var p memoPDPayload
 	raw := c.FormValue("data")
 	if raw == "" {
 		raw = string(c.Body())
 	}
 	if err := json.Unmarshal([]byte(raw), &p); err != nil {
-		return nil, nil, fiber.NewError(fiber.StatusBadRequest, "invalid body")
+		return nil, nil, nil, fiber.NewError(fiber.StatusBadRequest, "invalid body")
 	}
 	files, err := erpIssueFormFiles(c)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return &p, files, nil
+	itemFiles, err := erpIssueFormFilesField(c, "item_files")
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return &p, files, itemFiles, nil
 }
 
 func memoPDValidDate(label string, v *string) error {
@@ -583,7 +589,7 @@ func (h *MemoPDHandler) writeItems(ctx context.Context, tx pgx.Tx, id int64, ite
 	return nil
 }
 
-func memoPDSaveFiles(ctx context.Context, c *fiber.Ctx, tx pgx.Tx, id, userID int64, files []erpIssueFile) ([]string, error) {
+func memoPDSaveFiles(ctx context.Context, c *fiber.Ctx, tx pgx.Tx, id, userID int64, section string, files []erpIssueFile) ([]string, error) {
 	if len(files) == 0 {
 		return nil, nil
 	}
@@ -605,13 +611,71 @@ func memoPDSaveFiles(ctx context.Context, c *fiber.Ctx, tx pgx.Tx, id, userID in
 		}
 		saved = append(saved, path)
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO memo_pd_attachment (memo_pd_id, file_name, file_path, file_size, file_type, uploaded_by)
-			VALUES ($1,$2,$3,$4,$5,$6)`, id, f.name, uploadURLPath(path), f.header.Size, f.mimeType, userID); err != nil {
+			INSERT INTO memo_pd_attachment (memo_pd_id, file_name, file_path, file_size, file_type, uploaded_by, section)
+			VALUES ($1,$2,$3,$4,$5,$6,$7)`, id, f.name, uploadURLPath(path), f.header.Size, f.mimeType, userID, section); err != nil {
 			erpIssueRemoveFiles(saved)
 			return nil, fiber.NewError(fiber.StatusInternalServerError, "ไม่สามารถบันทึกไฟล์แนบได้")
 		}
 	}
 	return saved, nil
+}
+
+// memoPDWriteAttachments removes the requested files and saves the new ones on tx. sectionHeadOnly: the Section Head
+// may only touch the ITEMS section. Returns the paths written (delete if the commit fails) and the paths of the
+// removed rows (delete after the commit).
+func memoPDWriteAttachments(ctx context.Context, c *fiber.Ctx, tx pgx.Tx, id, userID int64, removeIDs []int64, general, item []erpIssueFile, sectionHeadOnly bool) (saved, removed []string, err error) {
+	if len(removeIDs) > 0 {
+		rows, err := tx.Query(ctx, `DELETE FROM memo_pd_attachment WHERE memo_pd_id = $1 AND id = ANY($2)
+			AND (NOT $3::boolean OR section = 'ITEMS') RETURNING file_path`, id, removeIDs, sectionHeadOnly)
+		if err != nil {
+			return nil, nil, err
+		}
+		for rows.Next() {
+			var fp string
+			if err := rows.Scan(&fp); err != nil {
+				rows.Close()
+				return nil, nil, err
+			}
+			removed = append(removed, fp)
+		}
+		rows.Close()
+	}
+	if sectionHeadOnly {
+		general = nil
+	}
+	for _, s := range []struct {
+		section string
+		files   []erpIssueFile
+	}{{"GENERAL", general}, {"ITEMS", item}} {
+		if len(s.files) == 0 {
+			continue
+		}
+		var have int
+		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM memo_pd_attachment WHERE memo_pd_id = $1 AND section = $2`, id, s.section).Scan(&have); err != nil {
+			erpIssueRemoveFiles(saved)
+			return nil, nil, err
+		}
+		if have+len(s.files) > memoPDMaxFiles {
+			erpIssueRemoveFiles(saved)
+			return nil, nil, fiber.NewError(fiber.StatusBadRequest, fmt.Sprintf("แนบไฟล์ได้ไม่เกิน %d ไฟล์ต่อส่วน", memoPDMaxFiles))
+		}
+		paths, err := memoPDSaveFiles(ctx, c, tx, id, userID, s.section, s.files)
+		if err != nil {
+			erpIssueRemoveFiles(saved)
+			return nil, nil, err
+		}
+		saved = append(saved, paths...)
+	}
+	return saved, removed, nil
+}
+
+// memoPDRemoveDiskFiles deletes the files behind removed attachment rows (after the commit).
+func memoPDRemoveDiskFiles(paths []string) {
+	for _, fp := range paths {
+		if rel, err := uploadRelFromValue(fp); err == nil {
+			os.Remove(filepath.Join(uploadRoot(), filepath.FromSlash(rel)))
+		}
+	}
 }
 
 func memoPDSavedMsg(status string) string {
@@ -630,14 +694,14 @@ func (h *MemoPDHandler) Create(c *fiber.Ctx) error {
 	if claims == nil {
 		return fiber.NewError(fiber.StatusUnauthorized, "unauthorized")
 	}
-	p, files, err := memoPDParse(c)
+	p, files, itemFiles, err := memoPDParse(c)
 	if err != nil {
 		return err
 	}
 	if err := p.validate(); err != nil {
 		return err
 	}
-	if len(files) > memoPDMaxFiles {
+	if len(files) > memoPDMaxFiles || len(itemFiles) > memoPDMaxFiles {
 		return fiber.NewError(fiber.StatusBadRequest, fmt.Sprintf("แนบไฟล์ได้ไม่เกิน %d ไฟล์", memoPDMaxFiles))
 	}
 	ctx := context.Background()
@@ -683,7 +747,7 @@ func (h *MemoPDHandler) Create(c *fiber.Ctx) error {
 	if err := h.writeItems(ctx, tx, id, p.Items); err != nil {
 		return err
 	}
-	saved, err := memoPDSaveFiles(ctx, c, tx, id, claims.UserID, files)
+	saved, _, err := memoPDWriteAttachments(ctx, c, tx, id, claims.UserID, nil, files, itemFiles, false)
 	if err != nil {
 		return err
 	}
@@ -709,7 +773,7 @@ func (h *MemoPDHandler) Update(c *fiber.Ctx) error {
 	if err != nil {
 		return fiber.NewError(fiber.StatusBadRequest, "invalid id")
 	}
-	p, files, err := memoPDParse(c)
+	p, files, itemFiles, err := memoPDParse(c)
 	if err != nil {
 		return err
 	}
@@ -781,7 +845,20 @@ func (h *MemoPDHandler) Update(c *fiber.Ctx) error {
 		if err := h.writeItems(ctx, tx, id, p.Items); err != nil {
 			return err
 		}
-		return h.finishUpdate(ctx, c, tx, id, claims.UserID, newStatus)
+		saved, removed, err := memoPDWriteAttachments(ctx, c, tx, id, claims.UserID, p.RemoveAttachmentIDs, nil, itemFiles, true)
+		if err != nil {
+			return err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			erpIssueRemoveFiles(saved)
+			return err
+		}
+		memoPDRemoveDiskFiles(removed)
+		m, err := h.load(ctx, id, claims.UserID)
+		if err != nil {
+			return err
+		}
+		return c.JSON(fiber.Map{"success": true, "message": memoPDSavedMsg(newStatus), "data": m})
 	}
 	if err := p.validate(); err != nil {
 		return err
@@ -792,30 +869,6 @@ func (h *MemoPDHandler) Update(c *fiber.Ctx) error {
 	approver := owner
 	if status != "DRAFT" && oldApprover != nil {
 		approver = *oldApprover
-	}
-
-	var removedPaths []string
-	if len(p.RemoveAttachmentIDs) > 0 {
-		rows, err := tx.Query(ctx, `DELETE FROM memo_pd_attachment WHERE memo_pd_id = $1 AND id = ANY($2) RETURNING file_path`, id, p.RemoveAttachmentIDs)
-		if err != nil {
-			return err
-		}
-		for rows.Next() {
-			var fp string
-			if err := rows.Scan(&fp); err != nil {
-				rows.Close()
-				return err
-			}
-			removedPaths = append(removedPaths, fp)
-		}
-		rows.Close()
-	}
-	var have int
-	if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM memo_pd_attachment WHERE memo_pd_id = $1`, id).Scan(&have); err != nil {
-		return err
-	}
-	if have+len(files) > memoPDMaxFiles {
-		return fiber.NewError(fiber.StatusBadRequest, fmt.Sprintf("แนบไฟล์ได้ไม่เกิน %d ไฟล์", memoPDMaxFiles))
 	}
 
 	if _, err := tx.Exec(ctx, `
@@ -830,7 +883,7 @@ func (h *MemoPDHandler) Update(c *fiber.Ctx) error {
 	if err := h.writeItems(ctx, tx, id, p.Items); err != nil {
 		return err
 	}
-	saved, err := memoPDSaveFiles(ctx, c, tx, id, claims.UserID, files)
+	saved, removed, err := memoPDWriteAttachments(ctx, c, tx, id, claims.UserID, p.RemoveAttachmentIDs, files, itemFiles, false)
 	if err != nil {
 		return err
 	}
@@ -838,11 +891,7 @@ func (h *MemoPDHandler) Update(c *fiber.Ctx) error {
 		erpIssueRemoveFiles(saved)
 		return err
 	}
-	for _, fp := range removedPaths {
-		if rel, err := uploadRelFromValue(fp); err == nil {
-			os.Remove(filepath.Join(uploadRoot(), filepath.FromSlash(rel)))
-		}
-	}
+	memoPDRemoveDiskFiles(removed)
 	m, err := h.load(ctx, id, claims.UserID)
 	if err != nil {
 		return err
