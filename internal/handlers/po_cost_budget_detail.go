@@ -31,6 +31,31 @@ type costBudgetDetailProject struct {
 // spent_amount (pcProjectSpentSQL) still uses line_net (VAT-inclusive, net of WHT) — a different basis.
 const pcExVatSQL = `(COALESCE(l.amount, l.qty * l.unit_price) - l.line_discount)`
 
+// poLineNetSQL is the Pu.Cost value of one PO line (alias l, its PO alias o): ex-VAT / ex-WHT and after every
+// discount - the line discount, discounts 2 + 3 (step_disc_amt) and the Special Discount. An averaged Special
+// Discount is already inside line_discount; otherwise it is spread over the PO's live lines by value.
+func poLineNetSQL(l, o string) string {
+	base := func(a string) string {
+		return "(" + a + ".qty_ordered * " + a + ".unit_price - COALESCE(" + a + ".line_discount, 0) - COALESCE(" + a + ".step_disc_amt, 0))"
+	}
+	return "(" + base(l) + " * (CASE WHEN COALESCE(" + o + ".special_discount_avg, false) OR COALESCE(" + o + ".special_discount_amount, 0) = 0 THEN 1" +
+		" ELSE COALESCE(1 - " + o + ".special_discount_amount / NULLIF((SELECT SUM(" + base("sx") + ") FROM purchase_order_line sx" +
+		" WHERE sx.po_id = " + o + ".id AND sx.status <> 'CANCELLED'), 0), 1) END))"
+}
+
+// woLineNetSQL is the same for a work order line (alias l, its work order alias w), following calcWorkOrderLines:
+// the line's own discount, then the special discount spread over the lines by value.
+func woLineNetSQL(l, w string) string {
+	base := func(a string) string {
+		gross := a + ".qty * " + a + ".unit_price"
+		return "(" + gross + " - CASE WHEN COALESCE(" + w + ".use_discount, false) THEN (CASE WHEN " + a + ".disc_type = 'amt' THEN COALESCE(" + a + ".disc, 0)" +
+			" ELSE " + gross + " * COALESCE(" + a + ".disc, 0) / 100 END) ELSE 0 END)"
+	}
+	return "(" + base(l) + " * (CASE WHEN COALESCE(" + w + ".special_discount_amount, 0) = 0 THEN 1" +
+		" ELSE COALESCE(1 - " + w + ".special_discount_amount / NULLIF((SELECT SUM(" + base("sx") + ") FROM work_order_line sx" +
+		" WHERE sx.wo_id = " + w + ".id), 0), 1) END))"
+}
+
 // woLineCostSubgroupJoin maps a work_order_line (alias `wol`) to its cost_subgroup as alias `wom`
 // (wom.cost_subgroup_id). A WO line stores the COMBINED cost code text (e.g. LP30303), not an id, so the code is
 // rebuilt from the cost tree (costCodeSQL) and matched; one line maps to exactly one non-Head, non-Major subgroup
@@ -92,7 +117,7 @@ type costBudgetPurchaseLine struct {
 // @Description  Flat ordered list with row_type MAJOR | HEAD | ITEM. ITEM rows (NOT is_head AND NOT is_major) are the
 // @Description  subgroups that have a PO line in the project (POs not DRAFT/REJECTED/CANCELLED/deleted; order_type is NOT
 // @Description  filtered), a project_cost_budget row, OR an APPROVED petty cash line charged to that cost code. budget comes from
-// @Description  project_cost_budget (LEFT JOIN, no row => 0). po_cost = SUM(qty_ordered * unit_price); pc_cost = SUM(amount -
+// @Description  project_cost_budget (LEFT JOIN, no row => 0). po_cost = PO lines ex-VAT after every discount (poLineNetSQL); pc_cost = SUM(amount -
 // @Description  line_discount) of APPROVED petty cash lines (header status APPROVED, the LINE's project_code = this project) —
 // @Description  EX-VAT/ex-WHT, unlike spent_amount in GET /master/projects which is line_net (VAT-inclusive). pu_cost = po_cost + pc_cost.
 // @Description  ac_cost = what the finance page has paid (SAVED contractor-log bills of PO / WO / petty cash, before VAT / WHT, spread over the document's lines by value) plus the POSTED transfer amounts (cost moves with a transfer, like pu_cost). HEAD = sum of its group's ITEM rows, MAJOR = sum of all ITEM rows of its job
@@ -144,7 +169,7 @@ func (h *POHandler) CostBudgetDetail(c *fiber.Ctx) error {
 	rows, err := h.db.Query(ctx, `
 		WITH po_raw AS (
 			SELECT pol.cost_subgroup_id,
-			       SUM(pol.qty_ordered * pol.unit_price)::float8 AS po_cost
+			       SUM(`+poLineNetSQL("pol", "po")+`)::float8 AS po_cost
 			FROM purchase_order_line pol
 			JOIN purchase_order po ON po.id = pol.po_id
 			WHERE po.project_code = $1
@@ -154,10 +179,10 @@ func (h *POHandler) CostBudgetDetail(c *fiber.Ctx) error {
 			  AND pol.cost_subgroup_id IS NOT NULL
 			GROUP BY pol.cost_subgroup_id
 		), wo_raw AS (
-			-- APPROVED work orders of the project: qty * unit_price per line (same basis as PO), charged to the
+			-- APPROVED work orders of the project: each line after discounts, ex-VAT (same basis as PO), charged to the
 			-- cost code written on the line. Counted in po_cost together with PO and transfers.
 			SELECT wom.cost_subgroup_id,
-			       SUM(wol.qty * wol.unit_price)::float8 AS wo_cost
+			       SUM(`+woLineNetSQL("wol", "wo")+`)::float8 AS wo_cost
 			FROM work_order_line wol
 			JOIN work_order wo ON wo.id = wol.wo_id AND wo.project_code = $1 AND wo.status = 'APPROVED'
 			`+woLineCostSubgroupJoin()+`

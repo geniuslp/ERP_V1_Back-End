@@ -53,7 +53,7 @@ const billSignSQL = `(CASE WHEN bl.line_code IN ('ADV_DEDUCT', 'RETENTION') THEN
 var overviewListSQL = `
 WITH po AS (
 	SELECT o.project_code,
-	       SUM(COALESCE(l.amount, l.qty_ordered * l.unit_price) - COALESCE(l.line_discount, 0)) AS pu
+	       SUM(` + poLineNetSQL("l", "o") + `) AS pu
 	FROM purchase_order_line l
 	JOIN purchase_order o ON o.id = l.po_id
 	WHERE o.deleted_at IS NULL
@@ -62,7 +62,7 @@ WITH po AS (
 	  AND l.status <> 'CANCELLED'
 	GROUP BY o.project_code
 ), wo AS (
-	SELECT project_code, SUM(total_amount) AS pu
+	SELECT project_code, SUM(COALESCE(total_amount, 0) - COALESCE(discount_amount, 0)) AS pu
 	FROM work_order
 	WHERE project_code IS NOT NULL AND status IN (` + overviewWOStatuses + `)
 	GROUP BY project_code
@@ -183,7 +183,7 @@ type overviewRow struct {
 // @Summary      Project Overview — Contract Budget / Pu.Cost / Pu.Balance / Ac.Cost / Ac.Balance / Status
 // @Description  One row per project, computed in a single set-based query.
 // @Description  contract_budget = vo_amount for project_kind VO, else budget_amount.
-// @Description  pu_cost (committed, ex-VAT/ex-WHT) = PO lines (amount - line_discount; PO status APPROVED / PENDING_REAPPROVAL / legacy SENT, PARTIALLY_RECEIVED, RECEIVED; not deleted; line not CANCELLED) + WO total_amount (status APPROVED / PENDING_REAPPROVAL) + approved petty cash (amount - line_discount, ex-VAT/ex-WHT, the same basis as the Cost Budget page; NOT line_net, which spent_amount in GET /master/projects still uses). Memo is excluded.
+// @Description  pu_cost (committed, ex-VAT/ex-WHT) = PO lines (ex-VAT after every discount; PO status APPROVED / PENDING_REAPPROVAL / legacy SENT, PARTIALLY_RECEIVED, RECEIVED; not deleted; line not CANCELLED) + WO total_amount (status APPROVED / PENDING_REAPPROVAL; after discounts) + approved petty cash (amount - line_discount, ex-VAT/ex-WHT, the same basis as the Cost Budget page; NOT line_net, which spent_amount in GET /master/projects still uses). Memo is excluded.
 // @Description  ac_cost (actual) = what the finance page has paid: for PO, WO and petty cash alike, the SAVED contractor-log bills (ADV + PROGRESS - ADV_DEDUCT - RETENTION held back, + RETENTION paid out later), before VAT and before withholding tax. Received goods, approved petty cash and old payment_log rows are NOT counted.
 // @Description  pu_balance = contract_budget - pu_cost; ac_balance = contract_budget - ac_cost (NULL sources count as 0, no rounding).
 // @Description  status (from pu_cost / contract_budget): CLOSED (project.status) first, then INACTIVE (project.status INACTIVE or is_active=false), NO_BUDGET (budget <= 0), OVER_BUDGET (> 100%), NEAR_LIMIT (>= 90%), NORMAL. usage_pct is that ratio in percent (null when the budget is 0).

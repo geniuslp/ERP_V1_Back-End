@@ -22,7 +22,7 @@ type costBudgetPOLine struct {
 	Unit        *string `json:"unit"`
 	Remarks     *string `json:"remarks"`
 	POStatus    string  `json:"po_status"`
-	Amount      float64 `json:"amount"` // PO: qty_ordered * unit_price (reference); PC: amount - line_discount (ex-VAT)
+	Amount      float64 `json:"amount"` // PO / WO: ex-VAT after every discount; PC: amount - line_discount (ex-VAT)
 	// ExpenseAmount (ยอดรายจ่าย) = this row's share of what the finance page has paid on its document (SAVED
 	// contractor-log bills, before VAT / WHT, spread over the document's lines by value); a transfer row carries its
 	// amount (cost moves with the transfer). SUM = the cost code's ac_cost on cost-budget-detail.
@@ -41,8 +41,8 @@ type costBudgetPOLine struct {
 
 // CostBudgetPOLines godoc
 // @Summary      Cost Budget — PO and petty cash lines charged to one cost code of a project
-// @Description  Rows behind the Pu.Cost figure of one ITEM row of GET /po/{projectCode}/cost-budget-detail. Filtered by ids only (project_code + cost_subgroup_id, never the displayed cost code) with EXACTLY the Pu rule: po.deleted_at IS NULL, po.status NOT IN (DRAFT, REJECTED, CANCELLED), line status <> CANCELLED. So SUM(amount) = the row's pu_cost. quantity = qty_ordered; amount = qty_ordered * unit_price (reference only). item_name = material name + spec, falling back to the line description (same as the purchases drill-down). unit = material_code unit. Ordered by po_no, line_no; not paginated (one cost code in one project). 404 when the cost code is not an ITEM of this project's budget page (no budget row, no PO line and no APPROVED petty cash line).
-// @Description  Every row has source: "PO" (the rows above) or "PC" — APPROVED petty cash lines (header status APPROVED, the LINE's project_code = this project, cost_subgroup_id = this cost code) mapped as: po_id = petty cash header id, po_no = petty cash document number (PC-YYYYMM-NNNN), po_status = petty cash status, item_name = line description else material name + spec, quantity = line qty, amount = amount - line_discount (EX-VAT/ex-WHT; spent_amount in GET /master/projects uses line_net, VAT-inclusive). The PC amounts sum to the row's pc_cost on cost-budget-detail; PO amounts stay qty_ordered * unit_price as before. costSubgroupId may be the literal "none": returns only the PC rows of the project with no cost code (the unassigned row), 404 if there are none. Order: PO rows first, then PC, each by document number, line_no.
+// @Description  Rows behind the Pu.Cost figure of one ITEM row of GET /po/{projectCode}/cost-budget-detail. Filtered by ids only (project_code + cost_subgroup_id, never the displayed cost code) with EXACTLY the Pu rule: po.deleted_at IS NULL, po.status NOT IN (DRAFT, REJECTED, CANCELLED), line status <> CANCELLED. So SUM(amount) = the row's pu_cost. quantity = qty_ordered; amount = ex-VAT after every discount. item_name = material name + spec, falling back to the line description (same as the purchases drill-down). unit = material_code unit. Ordered by po_no, line_no; not paginated (one cost code in one project). 404 when the cost code is not an ITEM of this project's budget page (no budget row, no PO line and no APPROVED petty cash line).
+// @Description  Every row has source: "PO" (the rows above) or "PC" — APPROVED petty cash lines (header status APPROVED, the LINE's project_code = this project, cost_subgroup_id = this cost code) mapped as: po_id = petty cash header id, po_no = petty cash document number (PC-YYYYMM-NNNN), po_status = petty cash status, item_name = line description else material name + spec, quantity = line qty, amount = amount - line_discount (EX-VAT/ex-WHT; spent_amount in GET /master/projects uses line_net, VAT-inclusive). The PC amounts sum to the row's pc_cost on cost-budget-detail; PO and WO amounts are ex-VAT after every discount. costSubgroupId may be the literal "none": returns only the PC rows of the project with no cost code (the unassigned row), 404 if there are none. Order: PO rows first, then PC, each by document number, line_no.
 // @Tags         Purchase Order
 // @Security     BearerAuth
 // @Produce      json
@@ -134,7 +134,7 @@ func (h *POHandler) CostBudgetPOLines(c *fiber.Ctx) error {
 			       ) AS item_name,
 			       pol.qty_ordered::float8 AS quantity, un.unit_name AS unit, COALESCE(NULLIF(TRIM(pol.remarks), ''), NULLIF(TRIM(po.remarks), '')) AS remarks,
 			       po.status AS po_status,
-			       (pol.qty_ordered * pol.unit_price)::float8 AS amount,
+			       `+poLineNetSQL("pol", "po")+`::float8 AS amount,
 			       po.created_at AS created_at, po.updated_at AS updated_at,
 			       COALESCE(NULLIF(TRIM(uu.full_name), ''), uu.username) AS updated_by_name,
 			       (CASE WHEN COALESCE(pt.tw, 0) > 0
@@ -165,7 +165,7 @@ func (h *POHandler) CostBudgetPOLines(c *fiber.Ctx) error {
 			       NULLIF(TRIM(wol.description), ''),
 			       wol.qty::float8, NULL::text, COALESCE(NULLIF(TRIM(wol.remarks), ''), NULLIF(TRIM(wo.remarks), '')),
 			       wo.status,
-			       (wol.qty * wol.unit_price)::float8,
+			       `+woLineNetSQL("wol", "wo")+`::float8,
 			       wo.created_at, wo.updated_at,
 			       COALESCE(NULLIF(TRIM(uu.full_name), ''), uu.username),
 			       (wol.qty * wol.unit_price * COALESCE((SELECT SUM(bl.amount * `+billSignSQL+`) FROM wo_contractor_log lg JOIN wo_contractor_log_bill b ON b.log_id = lg.id AND b.status = 'SAVED' JOIN wo_contractor_log_bill_line bl ON bl.bill_id = b.id AND bl.line_code IN ('ADV', 'PROGRESS', 'ADV_DEDUCT', 'RETENTION') WHERE lg.wo_id = wo.id), 0) / NULLIF((SELECT SUM(l2.qty * l2.unit_price) FROM work_order_line l2 WHERE l2.wo_id = wo.id), 0))::float8,
